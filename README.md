@@ -2,6 +2,8 @@
 
 Aorta is an original Blood UEFI x64 system in this repository: `BOOTX64.EFI` loads and validates a separate fixed-address ELF64 kernel, `aorta.elf`, then hands off a versioned `BootInfo` record. Verification status, confirmed milestones, and known host limitations are recorded in [PROJECT-STATUS.md](PROJECT-STATUS.md).
 
+![Aorta boot screen](docs/boot.png)
+
 ## Quick start
 
 ```sh
@@ -86,6 +88,6 @@ Each case builds a fresh temporary image via `tools/image.sh`, removes the image
 - Guest failures: inspect `serial.log` for ordered `AORTA:*` markers and `AORTA:ERROR:<NAME>` codes, plus `qemu-debug.log`, `registers.log`, and `qemu-stderr.log` in the run's log directory. Raise `TIMEOUT` or `--timeout` if a slow TCG run times out.
 - Object/codegen or ELF/PE layout failures: run `make check-artifacts MODE=release` (or `MODE=dev`) and read its `FAIL:`/`WARN:` lines. `make doctor` checks host tools and firmware paths.
 
-![Aorta boot screen](docs/boot.png)
+
 
 *QEMU/QMP release boot screendump.*
