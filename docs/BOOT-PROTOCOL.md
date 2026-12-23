@@ -5,6 +5,10 @@ Version 1 loader-to-kernel contract (`shared/protocol.blood`). `BootInfo` is a
 means it carries no UEFI boot-service or protocol pointers; it holds raw
 physical addresses and scalar metadata only.
 
+v0.2.0 leaves this contract, the loader, and the loader's
+`BOOT:VERSION:0.1.0` serial banner unchanged; kernel exception handling is
+kernel-owned and documented in [EXCEPTIONS.md](EXCEPTIONS.md).
+
 ## BootInfo layout
 
 Offsets are byte offsets from the BootInfo address passed to the kernel.
@@ -63,7 +67,7 @@ services or loader-owned state.
   mapping of that trusted-loader page is a precondition. No other argument
   values are defined.
 - Transfer uses `CALL`; at entry `RSP % 16 == 8` (return address at `[RSP]`).
-- `DF` is clear and `IF` is clear; interrupts are disabled at entry.
+- `DF` is clear and `IF` is clear; maskable interrupts are disabled at entry.
 - The stack is a page-aligned 64 KiB region (`STACK_SIZE`) allocated by the
   loader; its range must be disjoint from the other three regions.
 - No SSE use: the handoff and entry contract involve general-purpose integer
@@ -72,24 +76,37 @@ services or loader-owned state.
 
 ## Kernel checks
 
-The kernel verifies `IF`/`DF` are clear, `RSP` lies inside the declared stack,
-and the actual linked `.bss` bounds are nonempty and zero. It validates
-`BootInfo`/framebuffer, then walks `map_size / desc_size` entries using the
-returned `desc_size` stride, rejecting arithmetic overflow in counts and
-ranges. It counts type-7 conventional pages and regions, rejects type-7 ranges
-overlapping the kernel or stack, and requires each kernel allocation to have
-single-descriptor entire-range coverage by type-1 (`EfiLoaderCode`) and each
-stack allocation to have single-descriptor entire-range coverage by type-2
-(`EfiLoaderData`). BootInfo and the memory map are type-2 allocations. No claim
-is made for other platforms or firmware.
+After emitting `AORTA:KERNEL_ENTRY` and `KERNEL:VERSION:0.2.0`, the kernel
+verifies `IF`/`DF` are clear, verifies the `BootInfo` record address is
+non-null, page-aligned, and within the low canonical window (readable mapping
+is trusted), and validates `BootInfo`/framebuffer. Only then does it check
+that `RSP` lies inside the declared stack and the actual linked `.bss` bounds
+are nonempty and zero. It then installs its kernel-owned exception
+GDT/TSS/IDT and reserved `#DF` stack, rechecks `IF`/`DF`, and emits
+`AORTA-CPU:TABLES_OK` before map validation (see
+[EXCEPTIONS.md](EXCEPTIONS.md)). It walks `map_size / desc_size` entries
+using the returned `desc_size` stride, rejecting arithmetic overflow in counts
+and ranges. It counts type-7 conventional pages and regions, rejects type-7
+ranges overlapping the kernel or stack, and requires each kernel allocation to
+have single-descriptor entire-range coverage by type-1 (`EfiLoaderCode`) and
+each stack allocation to have single-descriptor entire-range coverage by
+type-2 (`EfiLoaderData`). BootInfo and the memory map are type-2 allocations.
+No claim is made for other platforms or firmware.
 
 ## Inherited mappings and trust
 
 Page mappings are inherited from the loader/firmware environment. This handoff
-adds no new page tables and installs no IDT. It makes no W^X promise: nothing
-asserts that executable pages are read-only or writable pages non-executable.
-UEFI firmware and boot services are trusted; validation rejects malformed
-shapes, bounds, and overflow but does not authenticate firmware or guarantee
-against an arbitrary executable file that satisfies the ELF contract.
+adds no new page tables and changes no paging state or permissions; the
+kernel's exception GDT/TSS/IDT and reserved `#DF` stack live in kernel BSS
+covered by the existing kernel mapping. The kernel installs exception gates
+only for ring 0 exception handling; it does not enable maskable interrupts
+(`IF` stays clear) or add IRQ handling. Exception delivery, diagnostics, and
+halt are not guaranteed if inherited mappings or exception tables are
+unusable, and a fatal fault can escalate to a triple fault. It makes no W^X
+promise: nothing asserts that executable pages are read-only or writable pages
+non-executable. UEFI firmware and boot services are trusted; validation
+rejects malformed shapes, bounds, and overflow but does not authenticate
+firmware or guarantee against an arbitrary executable file that satisfies the
+ELF contract.
 `shared/protocol.blood` is pure arithmetic validation with no service, FFI, or
 hardware dependencies; its host tests live in `shared/protocol_tests.blood`.
