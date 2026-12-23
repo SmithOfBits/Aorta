@@ -25,7 +25,8 @@ priv const SCREEN_TEXT_B: u8 = 240u8
 priv const SCREEN_FONT_ROWS: u64 = 7u64
 priv const SCREEN_FONT_COLS: u64 = 5u64
 priv const SCREEN_FONT_GLYPH_QUESTION: u64 = 42u64
-priv const SCREEN_FONT_DATA: [u8; 301] = [
+priv const SCREEN_FONT_GLYPH_HASH: u64 = 43u64
+priv const SCREEN_FONT_DATA: [u8; 308] = [
     // 0: space
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     // 1: 0
@@ -112,6 +113,8 @@ priv const SCREEN_FONT_DATA: [u8; 301] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x04,
     // 42: ?
     0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04,
+    // 43: #
+    0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A,
 ]
 
 priv const SCREEN_CHAR_ADVANCE: u64 = 6u64
@@ -129,6 +132,7 @@ priv const SCREEN_LINE_BOOT_PROTOCOL: u64 = 4u64
 priv const SCREEN_LINE_SERIAL_OUTPUT: u64 = 5u64
 priv const SCREEN_LINE_FRAMEBUFFER: u64 = 6u64
 priv const SCREEN_LINE_MEMORY_MAP: u64 = 7u64
+priv const SCREEN_LINE_CPU_TABLES: u64 = 8u64
 priv const SCREEN_LINE_RESOLUTION: u64 = 9u64
 priv const SCREEN_LINE_DESCRIPTORS: u64 = 10u64
 priv const SCREEN_LINE_CONVENTIONAL: u64 = 11u64
@@ -141,6 +145,7 @@ priv const SCREEN_BOOT_PROTOCOL_TEXT: [u8; 18] = b"[OK] BOOT PROTOCOL"
 priv const SCREEN_SERIAL_OUTPUT_TEXT: [u8; 18] = b"[OK] SERIAL OUTPUT"
 priv const SCREEN_FRAMEBUFFER_TEXT: [u8; 16] = b"[OK] FRAMEBUFFER"
 priv const SCREEN_MEMORY_MAP_TEXT: [u8; 15] = b"[OK] MEMORY MAP"
+priv const SCREEN_CPU_TABLES_TEXT: [u8; 15] = b"[OK] CPU TABLES"
 priv const SCREEN_BOOT_COMPLETE_TEXT: [u8; 18] = b"[OK] BOOT COMPLETE"
 
 /// Volatile 32-bit framebuffer access supplied by the kernel entry point.
@@ -203,6 +208,9 @@ priv fn screen_glyph_index(ch: u8) -> u64 {
     if ch == '.' {
         return 41u64
     }
+    if ch == '#' {
+        return SCREEN_FONT_GLYPH_HASH
+    }
     SCREEN_FONT_GLYPH_QUESTION
 }
 
@@ -244,6 +252,20 @@ priv fn screen_put_u64(mut out: [u8], at: u64, value: u64) -> u64 {
     while i > 0u64 {
         i -= 1u64
         cursor = screen_put_byte(mut out, cursor, digits[i])
+    }
+    cursor
+}
+
+/// 16 uppercase hex digits for the framebuffer's uppercase-only font.
+priv fn screen_put_hex16(mut out: [u8], at: u64, value: u64) -> u64 {
+    let cursor: u64 = at
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let shift: u64 = (15u64 - i) * 4u64
+        let nibble: u8 = ((value >> shift) & 0xfu64).to_u8()
+        let ch: u8 = if nibble < 10u8 { 48u8 + nibble } else { 65u8 + (nibble - 10u8) }
+        cursor = screen_put_byte(mut out, cursor, ch)
+        i += 1u64
     }
     cursor
 }
@@ -388,9 +410,114 @@ priv fn render_screen(info: BootInfo, pages: u64, count: u64) -> bool needs { Vi
     screen_draw_line(info, scale, SCREEN_LINE_SERIAL_OUTPUT, SCREEN_SERIAL_OUTPUT_TEXT, text_color)
     screen_draw_line(info, scale, SCREEN_LINE_FRAMEBUFFER, SCREEN_FRAMEBUFFER_TEXT, text_color)
     screen_draw_line(info, scale, SCREEN_LINE_MEMORY_MAP, SCREEN_MEMORY_MAP_TEXT, text_color)
+    screen_draw_line(info, scale, SCREEN_LINE_CPU_TABLES, SCREEN_CPU_TABLES_TEXT, text_color)
     screen_draw_line(info, scale, SCREEN_LINE_RESOLUTION, resolution[0..res_len], text_color)
     screen_draw_line(info, scale, SCREEN_LINE_DESCRIPTORS, descriptors[0..map_len], text_color)
     screen_draw_line(info, scale, SCREEN_LINE_CONVENTIONAL, memory[0..mem_len], text_color)
     screen_draw_line(info, scale, SCREEN_LINE_BOOT_COMPLETE, SCREEN_BOOT_COMPLETE_TEXT, text_color)
+    true
+}
+
+
+/// Compact panic colors and bounded panel layout (8 lines at 2x scale).
+priv const SCREEN_PANIC_BG_R: u8 = 64u8
+priv const SCREEN_PANIC_BG_G: u8 = 8u8
+priv const SCREEN_PANIC_BG_B: u8 = 12u8
+priv const SCREEN_PANIC_TITLE_R: u8 = 255u8
+priv const SCREEN_PANIC_TITLE_G: u8 = 96u8
+priv const SCREEN_PANIC_TITLE_B: u8 = 96u8
+priv const SCREEN_PANIC_TEXT_R: u8 = 240u8
+priv const SCREEN_PANIC_TEXT_G: u8 = 240u8
+priv const SCREEN_PANIC_TEXT_B: u8 = 240u8
+priv const SCREEN_PANIC_LINE_TITLE: u64 = 0u64
+priv const SCREEN_PANIC_LINE_VECTOR: u64 = 1u64
+priv const SCREEN_PANIC_LINE_RIP: u64 = 2u64
+priv const SCREEN_PANIC_LINE_CS: u64 = 3u64
+priv const SCREEN_PANIC_LINE_RFLAGS: u64 = 4u64
+priv const SCREEN_PANIC_LINE_ERROR: u64 = 5u64
+priv const SCREEN_PANIC_LINE_CR2: u64 = 6u64
+priv const SCREEN_PANIC_LINE_HALTED: u64 = 7u64
+priv const SCREEN_PANIC_LINE_COUNT: u64 = 8u64
+priv const SCREEN_PANIC_MAX_CHARS: u64 = 40u64
+
+/// Draw a bounded compact panic panel over the top of a validated framebuffer.
+/// Returns false when the framebuffer or panel geometry is not safe to draw.
+priv fn render_panic_screen(
+    info: BootInfo,
+    vector: u64,
+    rip: u64,
+    cs: u64,
+    rflags: u64,
+    has_error: u64,
+    error: u64,
+    cr2: u64,
+) -> bool needs { Video } {
+    if !valid_framebuffer(info) {
+        return false
+    }
+    let scale: u64 = SCREEN_SCALE_SMALL
+    let text_width: u64 = (SCREEN_PANIC_MAX_CHARS * SCREEN_CHAR_ADVANCE - 1u64) * scale
+    let panel_height: u64 = SCREEN_MARGIN_Y * 2u64
+        + (SCREEN_PANIC_LINE_COUNT - 1u64) * SCREEN_LINE_ADVANCE * scale
+        + SCREEN_FONT_ROWS * scale
+    if text_width + SCREEN_MARGIN_X * 2u64 > info.width || panel_height > info.height {
+        return false
+    }
+
+    let background: u32 = screen_pack_color(info.pixel_format, SCREEN_PANIC_BG_R, SCREEN_PANIC_BG_G, SCREEN_PANIC_BG_B)
+    let title_color: u32 = screen_pack_color(info.pixel_format, SCREEN_PANIC_TITLE_R, SCREEN_PANIC_TITLE_G, SCREEN_PANIC_TITLE_B)
+    let text_color: u32 = screen_pack_color(info.pixel_format, SCREEN_PANIC_TEXT_R, SCREEN_PANIC_TEXT_G, SCREEN_PANIC_TEXT_B)
+    let y: u64 = 0u64
+    while y < panel_height {
+        Video.fill_u32(screen_pixel_address(info, 0u64, y), info.width, background)
+        y += 1u64
+    }
+
+    let vector_line: [u8; 64] = [0u8; 64]
+    let vector_len: u64 = screen_put_bytes(mut vector_line, 0u64, b"VECTOR: ")
+    let vector_len2: u64 = screen_put_u64(mut vector_line, vector_len, vector)
+    let vector_len3: u64 = screen_put_bytes(mut vector_line, vector_len2, b" ")
+    let vector_len4: u64 = exception_put_name(mut vector_line, vector_len3, vector)
+
+    let rip_line: [u8; 64] = [0u8; 64]
+    let rip_a: u64 = screen_put_bytes(mut rip_line, 0u64, b"RIP: 0X")
+    let rip_len: u64 = screen_put_hex16(mut rip_line, rip_a, rip)
+
+    let cs_line: [u8; 64] = [0u8; 64]
+    let cs_a: u64 = screen_put_bytes(mut cs_line, 0u64, b"CS: 0X")
+    let cs_len: u64 = screen_put_hex16(mut cs_line, cs_a, cs)
+
+    let flags_line: [u8; 64] = [0u8; 64]
+    let flags_a: u64 = screen_put_bytes(mut flags_line, 0u64, b"RFLAGS: 0X")
+    let flags_len: u64 = screen_put_hex16(mut flags_line, flags_a, rflags)
+
+    let error_line: [u8; 64] = [0u8; 64]
+    let error_len: u64 = if exception_has_error(has_error) {
+        let error_a: u64 = screen_put_bytes(mut error_line, 0u64, b"ERROR: 0X")
+        screen_put_hex16(mut error_line, error_a, error)
+    } else {
+        0u64
+    }
+
+    let cr2_line: [u8; 64] = [0u8; 64]
+    let cr2_len: u64 = if exception_has_cr2(vector) {
+        let cr2_a: u64 = screen_put_bytes(mut cr2_line, 0u64, b"CR2: 0X")
+        screen_put_hex16(mut cr2_line, cr2_a, cr2)
+    } else {
+        0u64
+    }
+
+    screen_draw_line(info, scale, SCREEN_PANIC_LINE_TITLE, b"AORTA PANIC", title_color)
+    screen_draw_line(info, scale, SCREEN_PANIC_LINE_VECTOR, vector_line[0..vector_len4], text_color)
+    screen_draw_line(info, scale, SCREEN_PANIC_LINE_RIP, rip_line[0..rip_len], text_color)
+    screen_draw_line(info, scale, SCREEN_PANIC_LINE_CS, cs_line[0..cs_len], text_color)
+    screen_draw_line(info, scale, SCREEN_PANIC_LINE_RFLAGS, flags_line[0..flags_len], text_color)
+    if error_len > 0u64 {
+        screen_draw_line(info, scale, SCREEN_PANIC_LINE_ERROR, error_line[0..error_len], text_color)
+    }
+    if cr2_len > 0u64 {
+        screen_draw_line(info, scale, SCREEN_PANIC_LINE_CR2, cr2_line[0..cr2_len], text_color)
+    }
+    screen_draw_line(info, scale, SCREEN_PANIC_LINE_HALTED, b"HALTED", title_color)
     true
 }

@@ -1,0 +1,447 @@
+/// Aorta x86-64 CPU tables (GDT/TSS/IDT), installation and exception dispatch.
+namespace aorta;
+
+/// Page-aligned table block layout returned by `aorta_tables_base()`.
+priv const CPU_TABLE_GDT_OFFSET: u64 = 0u64;
+priv const CPU_TABLE_GDT_BYTES: u64 = 40u64;
+priv const CPU_TABLE_TSS_OFFSET: u64 = 48u64;
+priv const CPU_TABLE_TSS_LIMIT: u64 = 103u64;
+priv const CPU_TABLE_TSS_BYTES: u64 = 104u64;
+priv const CPU_TABLE_INFO_OFFSET: u64 = 152u64;
+priv const CPU_TABLE_GUARD_OFFSET: u64 = 160u64;
+priv const CPU_TABLE_IDT_OFFSET: u64 = 4096u64;
+priv const CPU_TABLE_IDT_ENTRIES: u64 = 256u64;
+priv const CPU_TABLE_IDT_ENTRY_BYTES: u64 = 16u64;
+priv const CPU_TABLE_IDT_BYTES: u64 = 4096u64;
+priv const CPU_TABLE_IST_OFFSET: u64 = 8192u64;
+priv const CPU_TABLE_IST_BYTES: u64 = 16384u64;
+priv const CPU_TABLE_TOTAL_BYTES: u64 = 24576u64;
+priv const CPU_STUB_BYTES: u64 = 2048u64;
+priv const CPU_PAGE_MASK: u64 = 4095u64;
+priv const CPU_DESCRIPTOR_BYTES: u64 = 8u64;
+priv const CPU_U32_BYTES: u64 = 4u64;
+
+/// Descriptor encodings.
+priv const CPU_GDT_NULL: u64 = 0x0000000000000000u64;
+priv const CPU_GDT_CODE: u64 = 0x00af9b000000ffffu64;
+priv const CPU_GDT_DATA: u64 = 0x00cf93000000ffffu64;
+priv const CPU_GDT_CODE_OFFSET: u64 = 8u64;
+priv const CPU_GDT_DATA_OFFSET: u64 = 16u64;
+priv const CPU_GDT_TSS_OFFSET: u64 = 24u64;
+priv const CPU_TSS_ACCESS: u64 = 0x89u64;
+priv const CPU_SELECTOR_CS: u64 = 0x08u64;
+priv const CPU_SELECTOR_DATA: u64 = 0x10u64;
+priv const CPU_SELECTOR_TSS: u64 = 0x18u64;
+priv const CPU_IDT_TYPE_ATTR: u64 = 0x8eu64;
+priv const CPU_IDT_IST_DF: u64 = 1u64;
+priv const CPU_TSS_IST1_OFFSET: u64 = 36u64;
+priv const CPU_TSS_IOMAP_OFFSET: u64 = 102u64;
+priv const CPU_TSS_IOMAP_BASE: u64 = 104u64;
+
+/// Vector and flag constants.
+priv const CPU_VECTOR_DF: u64 = 8u64;
+priv const CPU_VECTOR_BP: u64 = 3u64;
+priv const CPU_VECTOR_PF: u64 = 14u64;
+priv const CPU_RFLAGS_IF: u64 = 0x200u64;
+
+/// Serial diagnostic fragments and labels.
+priv const EXCEPTION_LABEL_NAME: [u8; 6] = b" NAME=";
+priv const EXCEPTION_LABEL_RIP: [u8; 7] = b" RIP=0x";
+priv const EXCEPTION_LABEL_CS: [u8; 6] = b" CS=0x";
+priv const EXCEPTION_LABEL_RFLAGS: [u8; 10] = b" RFLAGS=0x";
+priv const EXCEPTION_LABEL_ERROR: [u8; 9] = b" ERROR=0x";
+priv const EXCEPTION_LABEL_CR2: [u8; 7] = b" CR2=0x";
+priv const EXCEPTION_SERIAL_EOL: [u8; 2] = b"\r\n";
+
+/// 24-qword exception frame layout shared with `arch/x86_64/exceptions.asm`.
+priv const EXC_FRAME_CR2: u64 = 0u64;
+priv const EXC_FRAME_R15: u64 = 8u64;
+priv const EXC_FRAME_R14: u64 = 16u64;
+priv const EXC_FRAME_R13: u64 = 24u64;
+priv const EXC_FRAME_R12: u64 = 32u64;
+priv const EXC_FRAME_R11: u64 = 40u64;
+priv const EXC_FRAME_R10: u64 = 48u64;
+priv const EXC_FRAME_R9: u64 = 56u64;
+priv const EXC_FRAME_R8: u64 = 64u64;
+priv const EXC_FRAME_RBP: u64 = 72u64;
+priv const EXC_FRAME_RDI: u64 = 80u64;
+priv const EXC_FRAME_RSI: u64 = 88u64;
+priv const EXC_FRAME_RDX: u64 = 96u64;
+priv const EXC_FRAME_RCX: u64 = 104u64;
+priv const EXC_FRAME_RBX: u64 = 112u64;
+priv const EXC_FRAME_RAX: u64 = 120u64;
+priv const EXC_FRAME_VECTOR: u64 = 128u64;
+priv const EXC_FRAME_HAS_ERROR: u64 = 136u64;
+priv const EXC_FRAME_ERROR: u64 = 144u64;
+priv const EXC_FRAME_RIP: u64 = 152u64;
+priv const EXC_FRAME_CS: u64 = 160u64;
+priv const EXC_FRAME_RFLAGS: u64 = 168u64;
+priv const EXC_FRAME_RSP: u64 = 176u64;
+priv const EXC_FRAME_SS: u64 = 184u64;
+priv const EXC_FRAME_BYTES: u64 = 192u64;
+
+@derive(Copy)
+priv struct ExceptionInfo {
+    priv cr2: u64,
+    priv vector: u64,
+    priv has_error: u64,
+    priv error: u64,
+    priv rip: u64,
+    priv cs: u64,
+    priv rflags: u64,
+}
+
+priv fn cpu_tss_base(tables: u64) -> u64 {
+    tables + CPU_TABLE_TSS_OFFSET
+}
+
+priv fn cpu_ist1_top(tables: u64) -> u64 {
+    tables + CPU_TABLE_TOTAL_BYTES
+}
+
+priv fn cpu_tss_descriptor_low(tables: u64) -> u64 {
+    let base: u64 = cpu_tss_base(tables)
+    let limit: u64 = CPU_TABLE_TSS_LIMIT
+    (limit & 0xffffu64)
+        | ((base & 0xffffffu64) << 16u64)
+        | (CPU_TSS_ACCESS << 40u64)
+        | (((limit >> 16u64) & 0xfu64) << 48u64)
+        | (((base >> 24u64) & 0xffu64) << 56u64)
+}
+
+priv fn cpu_tss_descriptor_high(tables: u64) -> u64 {
+    (cpu_tss_base(tables) >> 32u64) & 0xffffffffu64
+}
+
+priv fn cpu_idt_ist_for_vector(vector: u64) -> u64 {
+    if vector == CPU_VECTOR_DF { CPU_IDT_IST_DF } else { 0u64 }
+}
+
+priv fn cpu_idt_entry_low(handler: u64, ist: u64) -> u64 {
+    (handler & 0xffffu64)
+        | (CPU_SELECTOR_CS << 16u64)
+        | ((ist & 0xffu64) << 32u64)
+        | (CPU_IDT_TYPE_ATTR << 40u64)
+        | (((handler >> 16u64) & 0xffffu64) << 48u64)
+}
+
+priv fn cpu_idt_entry_high(handler: u64) -> u64 {
+    (handler >> 32u64) & 0xffffffffu64
+}
+
+priv fn cpu_read_u64(addr: u64) -> u64 needs { std.Unsafe } {
+    if addr == 0u64 { return 0u64 }
+    std.ffi.Ptr.from_raw<u64>(addr).read()
+}
+
+priv fn cpu_write_u64(addr: u64, value: u64) needs { std.Unsafe } {
+    if addr == 0u64 { return }
+    std.ffi.MutPtr.from_raw<u64>(addr).write(value)
+}
+
+priv fn cpu_write_u32(addr: u64, value: u32) needs { std.Unsafe } {
+    if addr == 0u64 { return }
+    std.ffi.MutPtr.from_raw<u32>(addr).write(value)
+}
+
+priv fn cpu_write_u16(addr: u64, value: u16) needs { std.Unsafe } {
+    if addr == 0u64 { return }
+    std.ffi.MutPtr.from_raw<u16>(addr).write(value)
+}
+
+priv fn cpu_tables_in_bss_bounds(bss_start: u64, bss_end: u64, tables: u64) -> bool {
+    if tables == 0u64 || (tables & CPU_PAGE_MASK) != 0u64 { return false }
+    if bss_start == 0u64 || bss_end <= bss_start { return false }
+    if tables < bss_start || tables >= bss_end { return false }
+    bss_end - tables >= CPU_TABLE_TOTAL_BYTES
+}
+
+priv fn cpu_tables_storage_ok_bounds(
+    kernel_base: u64,
+    kernel_size: u64,
+    bss_start: u64,
+    bss_end: u64,
+    tables: u64,
+) -> bool {
+    if tables == 0u64 || (tables & CPU_PAGE_MASK) != 0u64 { return false }
+    if tables < kernel_base { return false }
+    let kernel_offset: u64 = tables - kernel_base
+    if kernel_offset >= kernel_size || kernel_size - kernel_offset < CPU_TABLE_TOTAL_BYTES { return false }
+    cpu_tables_in_bss_bounds(bss_start, bss_end, tables)
+}
+
+priv fn cpu_tables_storage_ok(kernel_base: u64, kernel_size: u64, tables: u64) -> bool needs { KernelSys } {
+    cpu_tables_storage_ok_bounds(
+        kernel_base,
+        kernel_size,
+        KernelSys.bss_start(),
+        KernelSys.bss_end(),
+        tables,
+    )
+}
+
+priv fn cpu_stub_range_ok(kernel_base: u64, kernel_size: u64, stubs: u64) -> bool {
+    if stubs == 0u64 || (stubs & 7u64) != 0u64 { return false }
+    if stubs < kernel_base { return false }
+    let offset: u64 = stubs - kernel_base
+    offset < kernel_size && kernel_size - offset >= CPU_STUB_BYTES
+}
+
+/// Build GDT, TSS, IDT, stored info pointer and fresh panic guard in Blood.
+/// Assumes `tables` is a page-aligned block of at least `CPU_TABLE_TOTAL_BYTES`
+/// and `stubs` points to 256 aligned u64 entry addresses.
+priv fn cpu_build_tables(tables: u64, info: u64, stubs: u64) -> bool needs { std.Unsafe } {
+    if tables == 0u64 || (tables & CPU_PAGE_MASK) != 0u64 { return false }
+    if stubs == 0u64 || (stubs & 7u64) != 0u64 { return false }
+
+    // GDT: null, 64-bit ring-0 code, ring-0 data, 16-byte available 64-bit TSS.
+    let gdt: u64 = tables + CPU_TABLE_GDT_OFFSET
+    cpu_write_u64(gdt, CPU_GDT_NULL)
+    cpu_write_u64(gdt + CPU_GDT_CODE_OFFSET, CPU_GDT_CODE)
+    cpu_write_u64(gdt + CPU_GDT_DATA_OFFSET, CPU_GDT_DATA)
+    cpu_write_u64(gdt + CPU_GDT_TSS_OFFSET, cpu_tss_descriptor_low(tables))
+    cpu_write_u64(gdt + CPU_GDT_TSS_OFFSET + CPU_DESCRIPTOR_BYTES, cpu_tss_descriptor_high(tables))
+    cpu_write_u64(tables + CPU_TABLE_GDT_BYTES, 0u64)
+
+    // TSS: 104 zeroed bytes, IST1 at +36 (aligned u32 halves), I/O map base at +102.
+    let tss: u64 = tables + CPU_TABLE_TSS_OFFSET
+    let z: u64 = 0u64
+    while z < CPU_TABLE_TSS_BYTES / CPU_DESCRIPTOR_BYTES {
+        cpu_write_u64(tss + z * CPU_DESCRIPTOR_BYTES, 0u64)
+        z += 1u64
+    }
+    let ist1: u64 = cpu_ist1_top(tables)
+    cpu_write_u32(tss + CPU_TSS_IST1_OFFSET, (ist1 & 0xffffffffu64).to_u32())
+    cpu_write_u32(tss + CPU_TSS_IST1_OFFSET + CPU_U32_BYTES, ((ist1 >> 32u64) & 0xffffffffu64).to_u32())
+    cpu_write_u16(tss + CPU_TSS_IOMAP_OFFSET, CPU_TSS_IOMAP_BASE.to_u16())
+    cpu_write_u64(tables + CPU_TABLE_INFO_OFFSET, info)
+    cpu_write_u64(tables + CPU_TABLE_GUARD_OFFSET, 0u64)
+
+    // IDT: 256 interrupt gates, CS=8, type 0x8e, IST1 for #DF (vector 8) only.
+    let index: u64 = 0u64
+    while index < CPU_TABLE_IDT_ENTRIES {
+        let handler: u64 = cpu_read_u64(stubs + index * CPU_DESCRIPTOR_BYTES)
+        if handler == 0u64 { return false }
+        let ist: u64 = cpu_idt_ist_for_vector(index)
+        let entry: u64 = tables + CPU_TABLE_IDT_OFFSET + index * CPU_TABLE_IDT_ENTRY_BYTES
+        cpu_write_u64(entry, cpu_idt_entry_low(handler, ist))
+        cpu_write_u64(entry + CPU_DESCRIPTOR_BYTES, cpu_idt_entry_high(handler))
+        index += 1u64
+    }
+    true
+}
+
+priv fn cpu_install_tables(kernel_base: u64, kernel_size: u64, info: u64) -> bool needs { std.Unsafe, KernelSys } {
+    let tables: u64 = KernelSys.tables_base()
+    if !cpu_tables_storage_ok(kernel_base, kernel_size, tables) { return false }
+    let stubs: u64 = KernelSys.stub_table()
+    if !cpu_stub_range_ok(kernel_base, kernel_size, stubs) { return false }
+    if !cpu_build_tables(tables, info, stubs) { return false }
+    KernelSys.load_tables() == 1u64
+}
+
+priv fn exception_frame_ok(frame: u64) -> bool {
+    frame != 0u64 && (frame & 7u64) == 0u64 && frame <= std.u64.MAX - EXC_FRAME_BYTES
+}
+
+/// Decode only the fields needed for dispatch using aligned pointer reads.
+/// Returns false without touching `out` for an invalid frame; the CPU frame is never modified.
+priv fn exception_frame_decode(frame: u64, mut out: ExceptionInfo) -> bool needs { std.Unsafe } {
+    if !exception_frame_ok(frame) { return false }
+    out.cr2 = cpu_read_u64(frame + EXC_FRAME_CR2)
+    out.vector = cpu_read_u64(frame + EXC_FRAME_VECTOR)
+    out.has_error = cpu_read_u64(frame + EXC_FRAME_HAS_ERROR)
+    out.error = cpu_read_u64(frame + EXC_FRAME_ERROR)
+    out.rip = cpu_read_u64(frame + EXC_FRAME_RIP)
+    out.cs = cpu_read_u64(frame + EXC_FRAME_CS)
+    out.rflags = cpu_read_u64(frame + EXC_FRAME_RFLAGS)
+    true
+}
+
+priv fn exception_put_name(mut out: [u8], at: u64, vector: u64) -> u64 {
+    if vector == 0u64 { return screen_put_bytes(mut out, at, b"#DE") }
+    if vector == 1u64 { return screen_put_bytes(mut out, at, b"#DB") }
+    if vector == 2u64 { return screen_put_bytes(mut out, at, b"NMI") }
+    if vector == 3u64 { return screen_put_bytes(mut out, at, b"#BP") }
+    if vector == 4u64 { return screen_put_bytes(mut out, at, b"#OF") }
+    if vector == 5u64 { return screen_put_bytes(mut out, at, b"#BR") }
+    if vector == 6u64 { return screen_put_bytes(mut out, at, b"#UD") }
+    if vector == 7u64 { return screen_put_bytes(mut out, at, b"#NM") }
+    if vector == 8u64 { return screen_put_bytes(mut out, at, b"#DF") }
+    if vector == 9u64 { return screen_put_bytes(mut out, at, b"#CSO") }
+    if vector == 10u64 { return screen_put_bytes(mut out, at, b"#TS") }
+    if vector == 11u64 { return screen_put_bytes(mut out, at, b"#NP") }
+    if vector == 12u64 { return screen_put_bytes(mut out, at, b"#SS") }
+    if vector == 13u64 { return screen_put_bytes(mut out, at, b"#GP") }
+    if vector == 14u64 { return screen_put_bytes(mut out, at, b"#PF") }
+    if vector == 15u64 { return screen_put_bytes(mut out, at, b"RESERVED") }
+    if vector == 16u64 { return screen_put_bytes(mut out, at, b"#MF") }
+    if vector == 17u64 { return screen_put_bytes(mut out, at, b"#AC") }
+    if vector == 18u64 { return screen_put_bytes(mut out, at, b"#MC") }
+    if vector == 19u64 { return screen_put_bytes(mut out, at, b"#XM") }
+    if vector == 20u64 { return screen_put_bytes(mut out, at, b"#VE") }
+    if vector == 21u64 { return screen_put_bytes(mut out, at, b"#CP") }
+    if vector == 28u64 { return screen_put_bytes(mut out, at, b"#HV") }
+    if vector == 29u64 { return screen_put_bytes(mut out, at, b"#VC") }
+    if vector == 30u64 { return screen_put_bytes(mut out, at, b"#SX") }
+    if vector <= 31u64 { return screen_put_bytes(mut out, at, b"RESERVED") }
+    screen_put_bytes(mut out, at, b"UNKNOWN")
+}
+
+priv fn exception_put_hex16_lower(mut out: [u8], at: u64, value: u64) -> u64 {
+    let cursor: u64 = at
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let shift: u64 = (15u64 - i) * 4u64
+        let nibble: u8 = ((value >> shift) & 0xfu64).to_u8()
+        let ch: u8 = if nibble < 10u8 { 48u8 + nibble } else { 97u8 + (nibble - 10u8) }
+        cursor = screen_put_byte(mut out, cursor, ch)
+        i += 1u64
+    }
+    cursor
+}
+
+priv fn exception_put_prefix(mut out: [u8], handled: bool, vector: u64) -> u64 {
+    let at: u64 = 0u64
+    if handled {
+        at = screen_put_bytes(mut out, at, b"AORTA-EXCEPTION:VECTOR=")
+    } else {
+        at = screen_put_bytes(mut out, at, b"AORTA:PANIC:VECTOR=")
+    }
+    screen_put_u64(mut out, at, vector)
+}
+
+priv fn exception_put_field(mut out: [u8], at: u64, label: [u8], value: u64) -> u64 {
+    let cursor: u64 = screen_put_bytes(mut out, at, label)
+    exception_put_hex16_lower(mut out, cursor, value)
+}
+
+priv fn exception_has_error(has_error: u64) -> bool {
+    has_error != 0u64
+}
+
+priv fn exception_has_cr2(vector: u64) -> bool {
+    vector == CPU_VECTOR_PF
+}
+
+priv fn exception_emit_field(label: [u8], value: u64) needs { PortIo } {
+    let buf: [u8; 32] = [0u8; 32]
+    let len: u64 = exception_put_field(mut buf, 0u64, label, value)
+    serial(buf[0..len])
+}
+
+/// Emit exactly one exception/panic line as bounded serial fragments.
+priv fn exception_emit_serial(info: ExceptionInfo, handled: bool) needs { PortIo } {
+    let head: [u8; 48] = [0u8; 48]
+    let head_len: u64 = exception_put_prefix(mut head, handled, info.vector)
+    serial(head[0..head_len])
+    serial(EXCEPTION_LABEL_NAME)
+    let name_buf: [u8; 16] = [0u8; 16]
+    let name_len: u64 = exception_put_name(mut name_buf, 0u64, info.vector)
+    serial(name_buf[0..name_len])
+    exception_emit_field(EXCEPTION_LABEL_RIP, info.rip)
+    exception_emit_field(EXCEPTION_LABEL_CS, info.cs)
+    exception_emit_field(EXCEPTION_LABEL_RFLAGS, info.rflags)
+    if exception_has_error(info.has_error) {
+        exception_emit_field(EXCEPTION_LABEL_ERROR, info.error)
+    }
+    if exception_has_cr2(info.vector) {
+        exception_emit_field(EXCEPTION_LABEL_CR2, info.cr2)
+    }
+    serial(EXCEPTION_SERIAL_EOL)
+}
+
+/// Revalidate immutable BootInfo and draw the bounded panic screen when safe.
+@inline(never)
+priv fn exception_panic_framebuffer(tables: u64, info: ExceptionInfo) -> bool needs { std.Unsafe, Video } {
+    if tables == 0u64 || (tables & CPU_PAGE_MASK) != 0u64 { return false }
+    let boot_info_addr: u64 = cpu_read_u64(tables + CPU_TABLE_INFO_OFFSET)
+    if !kernel_boot_info_readable(boot_info_addr) { return false }
+    let BootInfo { magic, version, size, fb_base, fb_size, width, height, stride, pixel_format, map_base, map_size, desc_size, desc_version, kernel_base, kernel_size, entry, stack_base, stack_size } = std.ffi.Ptr.from_raw<BootInfo>(boot_info_addr).read()
+    let boot = BootInfo { magic, version, size, fb_base, fb_size, width, height, stride, pixel_format, map_base, map_size, desc_size, desc_version, kernel_base, kernel_size, entry, stack_base, stack_size }
+    if !valid_boot_info(boot) { return false }
+    if exception_has_cr2(info.vector) {
+        let fb_end: u64 = boot.fb_base + boot.fb_size
+        if info.cr2 >= boot.fb_base && info.cr2 < fb_end { return false }
+    }
+    render_panic_screen(
+        boot,
+        info.vector,
+        info.rip,
+        info.cs,
+        info.rflags,
+        info.has_error,
+        info.error,
+        info.cr2,
+    )
+}
+
+priv fn exception_dispatch_run(frame: u64) -> u64 needs { std.Unsafe, PortIo, Video, KernelSys } {
+    let info: ExceptionInfo = ExceptionInfo {
+        cr2: 0u64,
+        vector: 0u64,
+        has_error: 0u64,
+        error: 0u64,
+        rip: 0u64,
+        cs: 0u64,
+        rflags: 0u64,
+    }
+    if !exception_frame_decode(frame, mut info) {
+        halt()
+        return 0u64
+    }
+
+    let handled: bool = info.vector == CPU_VECTOR_BP
+        && info.has_error == 0u64
+        && (info.rflags & CPU_RFLAGS_IF) == 0u64
+
+    let tables: u64 = KernelSys.tables_base()
+    let bss_start: u64 = KernelSys.bss_start()
+    let bss_end: u64 = KernelSys.bss_end()
+    let guard_ok: bool = cpu_tables_in_bss_bounds(bss_start, bss_end, tables)
+    if guard_ok {
+        let guard: u64 = cpu_read_u64(tables + CPU_TABLE_GUARD_OFFSET)
+        if guard != 0u64 {
+            // Nested fault while handling/panicking: avoid recursion and extra output.
+            halt()
+            0u64
+        }
+        cpu_write_u64(tables + CPU_TABLE_GUARD_OFFSET, 1u64)
+    }
+
+    if handled {
+        exception_emit_serial(info, true)
+        if guard_ok {
+            cpu_write_u64(tables + CPU_TABLE_GUARD_OFFSET, 0u64)
+        }
+        return 1u64
+    }
+
+    exception_emit_serial(info, false)
+    if guard_ok {
+        let screen_safe: bool = if info.vector == CPU_VECTOR_DF {
+            info.cs == CPU_SELECTOR_CS && cpu_read_u64(frame + EXC_FRAME_SS) == CPU_SELECTOR_DATA
+        } else {
+            true
+        }
+        if screen_safe {
+            let _ = exception_panic_framebuffer(tables, info)
+        }
+    }
+    halt()
+    0u64
+}
+
+/// SysV exception_dispatch adapter target: frame points to 24 u64 fields.
+@export("aorta_exception_dispatch")
+pub fn exception_dispatch(frame: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { PortIo } {
+            provide { Video } {
+                provide { KernelSys } {
+                    exception_dispatch_run(frame)
+                }
+            }
+        }
+    }
+}

@@ -1,4 +1,4 @@
-/// Aorta M2 fixed-address x86_64 SysV kernel entry and memory-map validation.
+/// Aorta fixed-address x86_64 SysV kernel entry, CPU tables, and memory-map validation.
 namespace aorta;
 
 priv const KERNEL_EFI_PAGE_SIZE: u64 = 4096u64;
@@ -20,6 +20,9 @@ priv extern service KernelSys {
     fn stack_pointer() -> u64 = "aorta_stack_pointer";
     fn bss_start() -> u64 = "aorta_bss_start_addr";
     fn bss_end() -> u64 = "aorta_bss_end_addr";
+    fn tables_base() -> u64 = "aorta_tables_base";
+    fn stub_table() -> u64 = "aorta_stub_table";
+    fn load_tables() -> u64 = "aorta_load_tables";
 }
 
 @derive(Copy)
@@ -230,12 +233,17 @@ priv fn kernel_render_from_info(info: u64, pages: u64, count: u64) -> bool needs
 priv fn kernel_run(info: u64) -> u64 needs { std.Unsafe, PortIo, Video, KernelSys } {
     serial_init()
     serial("AORTA:KERNEL_ENTRY\r\n")
+    serial("KERNEL:VERSION:0.2.0\r\n")
     if !kernel_cpu_state_ok() { return kernel_panic("CPU") }
     if !kernel_boot_info_readable(info) { return kernel_panic("BOOTINFO") }
-    let boot: BootInfo = std.ffi.Ptr.from_raw<BootInfo>(info).read()
+    let BootInfo { magic, version, size, fb_base, fb_size, width, height, stride, pixel_format, map_base, map_size, desc_size, desc_version, kernel_base, kernel_size, entry, stack_base, stack_size } = std.ffi.Ptr.from_raw<BootInfo>(info).read()
+    let boot = BootInfo { magic, version, size, fb_base, fb_size, width, height, stride, pixel_format, map_base, map_size, desc_size, desc_version, kernel_base, kernel_size, entry, stack_base, stack_size }
     if !valid_boot_info(boot) { return kernel_panic("BOOTINFO") }
     if !kernel_stack_state_ok(boot) { return kernel_panic("STACK") }
     if !kernel_bss_is_zero() { return kernel_panic("BSS") }
+    if !cpu_install_tables(boot.kernel_base, boot.kernel_size, info) { return kernel_panic("TABLES") }
+    if !kernel_cpu_state_ok() { return kernel_panic("CPU") }
+    serial("AORTA-CPU:TABLES_OK\r\n")
     serial("AORTA:BLOOD_KERNEL_OK\r\n")
 
     let .Some(summary) = kernel_map_from_info(info) else { return kernel_panic("MAP") }
@@ -257,7 +265,8 @@ priv fn kernel_run(info: u64) -> u64 needs { std.Unsafe, PortIo, Video, KernelSy
     0u64
 }
 
-/// M2 entry: validate CPU/protocol/stack/BSS, inspect the UEFI memory map, render, then halt.
+/// Kernel entry: validate CPU/protocol/stack/BSS, install early CPU tables,
+/// inspect the UEFI memory map, render, then halt.
 @export("aorta_kernel_main")
 pub fn kernel_main(info: u64) -> u64 {
     provide { std.Unsafe } {

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Freestanding Aorta codegen: boot COFF (efi_main) and kernel ELF (kernel_main).
-Usage: python3 tools/codegen.py {boot|kernel} OUT_DIR [dev|release]
+"""Freestanding Aorta codegen: boot COFF (efi_main) and kernel ELF (kernel_main,
+exception_dispatch). Usage: python3 tools/codegen.py {boot|kernel} OUT_DIR [dev|release]
 Needs Blood 0.0.19 (tag 2d107f137191b2c89b36998034017627a48fbf34) and LLVM 21
 on PATH via tools/host-env.sh. Saves OUT_DIR/{boot.obj,kernel.o}, OUT_DIR/raw/
 <guest>/ and OUT_DIR/reduced/<guest>.ll. No @export wrapper, TLS, hosted import,
@@ -17,15 +17,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BLOOD_VERSION, LLVM_MAJOR = "0.0.19", 21
 GUESTS = {
-    "boot": ("x86_64-pc-windows-msvc", "efi_main", "aorta.efi_main", "boot.obj", ("image", "table"), "pic", b"\x64\x86"),
-    "kernel": ("x86_64-unknown-linux-gnu", "kernel_main", "aorta.kernel_main", "kernel.o", ("info",), "static", b"\x7fELF"),
+    "boot": ("x86_64-pc-windows-msvc", "aorta.efi_main", "boot.obj",
+             (("efi_main", ("image", "table")),), "pic", b"\x64\x86"),
+    "kernel": ("x86_64-unknown-linux-gnu", "aorta", "kernel.o",
+               (("kernel_main", ("info",)), ("exception_dispatch", ("frame",))), "static", b"\x7fELF"),
 }
 PIPELINES = {"dev": ("default<O1>,correlated-propagation,instcombine", "1"), "release": ("default<O2>", "2")}
 ALLOWED_EXTERNS = {
     "boot": {"aorta_halt", "aorta_in8", "aorta_out8", "aorta_disable", "aorta_enter"},
     "kernel": {"aorta_halt", "aorta_in8", "aorta_out8", "aorta_video_load_u32",
                "aorta_video_fill_u32", "aorta_video_store_u32", "aorta_cpu_flags",
-               "aorta_stack_pointer", "aorta_bss_start_addr", "aorta_bss_end_addr"},
+               "aorta_stack_pointer", "aorta_bss_start_addr", "aorta_bss_end_addr",
+               "aorta_tables_base", "aorta_stub_table", "aorta_load_tables"},
 }
 DECL_PREFIX = {"hidden", "external", "internal", "private", "weak", "common", "linkonce", "linkonce_odr",
                "weak_odr", "available_externally", "dso_local", "dso_preemptable", "dllimport", "dllexport", "ccc"}
@@ -107,7 +110,8 @@ def check_tools() -> None:
 
 
 def build(guest: str, out_arg: str, profile: str) -> int:
-    target, entry, qualified, obj_name, param_names, reloc, magic = GUESTS[guest]
+    target, qualified, obj_name, entries, reloc, magic = GUESTS[guest]
+    entry_names = [name for name, _ in entries]
     pipeline, llc_opt = PIPELINES[profile]
     if not (ROOT / "package.blood").is_file():
         raise CodegenError(f"package.blood not found under {ROOT}")
@@ -148,19 +152,26 @@ def build(guest: str, out_arg: str, profile: str) -> int:
         shards = [p for p in sorted(raw_dir.glob("*.ll")) if not p.name.endswith("-rt.ll")]
         if not shards:
             raise CodegenError(f"no non-runtime LLVM shards in {raw_dir}")
-        bodies = []
+        bodies = {name: [] for name in entry_names}
         for shard in shards:
             for m in DEF_RE.finditer(shard.read_text(encoding="utf-8", errors="replace")):
                 prefix, name = m.group(1), sym(m.group(2))
-                if name.startswith("blood$") and f".{entry}$" in name and "fastcc" in prefix:
-                    bodies.append((name, m.group(3), prefix))
-        if len(bodies) != 1:
-            raise CodegenError(f"expected one fastcc body for {entry}; found {len(bodies)}")
-        body_sym, raw_params, body_prefix = bodies[0]
-        params = [p.strip() for p in raw_params.split(",") if p.strip()]
-        if not re.search(r"\bi64\s*$", body_prefix) or len(params) != len(param_names) or \
-                any(p.split()[0] != "i64" for p in params):
-            raise CodegenError(f"entry body {body_sym} must be i64({', '.join('i64' for _ in param_names)})")
+                if not (name.startswith("blood$") and "fastcc" in prefix):
+                    continue
+                for entry in entry_names:
+                    if f".{entry}$" in name:
+                        bodies[entry].append((name, m.group(3), prefix))
+        entry_specs = []
+        for entry, param_names in entries:
+            matches = bodies[entry]
+            if len(matches) != 1:
+                raise CodegenError(f"expected one fastcc body for {entry}; found {len(matches)}")
+            body_sym, raw_params, body_prefix = matches[0]
+            params = [p.strip() for p in raw_params.split(",") if p.strip()]
+            if not re.search(r"\bi64\s*$", body_prefix) or len(params) != len(param_names) or \
+                    any(p.split()[0] != "i64" for p in params):
+                raise CodegenError(f"entry body {body_sym} must be i64({', '.join('i64' for _ in param_names)})")
+            entry_specs.append((entry, param_names, body_sym))
         # Validate known typed cold noreturn trap declarations before staging.
         trap_stubs = {}
         for shard in shards:
@@ -181,7 +192,7 @@ def build(guest: str, out_arg: str, profile: str) -> int:
             cleaned, removed = strip_blame_calls(raw_text, shard.name, trap_stubs)
             wrappers = [sym(m.group(2)) for m in DEF_RE.finditer(raw_text)
                         if not sym(m.group(2)).startswith("blood$")
-                        and (sym(m.group(2)) == entry or "dllexport" in m.group(1))]
+                        and (sym(m.group(2)) in entry_names or "dllexport" in m.group(1))]
             if not removed and not wrappers:
                 continue
             cur = shard
@@ -201,14 +212,18 @@ def build(guest: str, out_arg: str, profile: str) -> int:
             plist = ", ".join(f"{t.strip()} %a{i}" for i, t in enumerate(trap_stubs[name].split(",")))
             trap_lines += [f"define hidden void @{name}({plist}) cold noreturn nounwind {{",
                            "entry:", "  call void @aorta_halt()", "  unreachable", "}", ""]
-        tlist = ", ".join("i64" for _ in param_names)
-        plist = ", ".join(f"i64 %{n}" for n in param_names)
         adapter, traps, linked = tmp / "adapter.ll", tmp / "traps.ll", tmp / "linked.ll"
-        adapter.write_text("\n".join([
-            f'target triple = "{target}"', "", f'declare fastcc i64 @"{body_sym}"({tlist})', "",
-            f"define i64 @{entry}({plist}) {{", "entry:",
-            f'  %r = call fastcc i64 @"{body_sym}"({plist})', "  ret i64 %r", "}", "",
-        ]), encoding="utf-8")
+        adapter_lines = [f'target triple = "{target}"', ""]
+        for entry, param_names, body_sym in entry_specs:
+            tlist = ", ".join("i64" for _ in param_names)
+            plist = ", ".join(f"i64 %{n}" for n in param_names)
+            adapter_lines += [
+                f'declare fastcc i64 @"{body_sym}"({tlist})', "",
+                f"define i64 @{entry}({plist}) {{", "entry:",
+                f'  %r = call fastcc i64 @"{body_sym}"({plist})',
+                "  ret i64 %r", "}", "",
+            ]
+        adapter.write_text("\n".join(adapter_lines), encoding="utf-8")
         traps.write_text("\n".join(trap_lines), encoding="utf-8")
         inputs = [str(staged.get(p, p)) for p in shards] + [str(adapter), str(traps)]
         subprocess.run(["llvm-link", "-S", *inputs, "-o", str(linked)], check=True, text=True, capture_output=True)
@@ -217,7 +232,7 @@ def build(guest: str, out_arg: str, profile: str) -> int:
         subprocess.run([
             "opt", f"-passes=forceattrs,internalize,globaldce,{pipeline},globaldce",
             "-force-attribute=noredzone", "-force-attribute=aorta_halt:noreturn",
-            f"-internalize-public-api-list={entry}", "-vectorize-loops=false",
+            f"-internalize-public-api-list={','.join(entry_names)}", "-vectorize-loops=false",
             "-vectorize-slp=false", "-S", "-o", str(opt_ll), str(linked),
         ], check=True, text=True, capture_output=True)
         os.replace(opt_ll, reduced_path)
@@ -241,8 +256,9 @@ def build(guest: str, out_arg: str, profile: str) -> int:
             attrs = " ".join(groups.get(n, "") for n in re.findall(r"#(\d+)", m.group(4)))
             if "noredzone" not in attrs and "noredzone" not in m.group(0):
                 raise CodegenError(f"function {name} is missing noredzone after forceattrs")
-        if entry not in defines:
-            raise CodegenError(f"adapter symbol @{entry} missing from reduced IR")
+        for entry in entry_names:
+            if entry not in defines:
+                raise CodegenError(f"adapter symbol @{entry} missing from reduced IR")
         obj_tmp = tmp / obj_name
         subprocess.run([
             "llc", f"-mtriple={target}", "-mcpu=x86-64", "-mattr=-sse,-sse2,-mmx",
@@ -284,8 +300,9 @@ def main(argv: list[str]) -> int:
         if detail:
             print(detail, file=sys.stderr)
         if "service_wiring" in detail:
-            print("codegen.py: hint: add @export(\"aorta_efi_main\") or @export(\"aorta_kernel_main\") "
-                  "to a provide-using root, or use `needs { ... }`.", file=sys.stderr)
+            print("codegen.py: hint: add @export(\"aorta_efi_main\"), @export(\"aorta_kernel_main\") "
+                  "or @export(\"aorta_exception_dispatch\") to a provide-using root, or use `needs { ... }`.",
+                  file=sys.stderr)
         return 1
     except FileNotFoundError as exc:
         print(f"codegen.py: {exc}; source tools/host-env.sh or run via make", file=sys.stderr)

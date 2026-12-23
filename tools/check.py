@@ -4,13 +4,14 @@ import re, struct, subprocess, sys
 from pathlib import Path
 PAGE, KERNEL_BASE, KERNEL_MAX_END = 0x1000, 0x02000000, 0x03000000
 BOOT_OBJECTS = ["boot.obj", "io.obj", "handoff.obj"]
-KERNEL_OBJECTS = ["kernel.o", "io.o", "screen.o", "kernel-extras.o"]
+KERNEL_OBJECTS = ["kernel.o", "io.o", "screen.o", "kernel-extras.o", "exceptions.o"]
 FORBIDDEN_DIRS = (("ImportTable", "import"), ("TLSTable", "TLS"), ("DelayImportDescriptor", "delay-import"))
 SYSCALL_RE = re.compile(r"\b(?:syscallq?|sysenter|sysexit|sysretq?|swapgs|rdfsbase|rdgsbase|wrfsbase|wrgsbase)\b")
 SIMD_RE = re.compile(r"\b(?:xmm|ymm|zmm)\d+\b|\bmm[0-7]\b|\bst\(\d\)|\bk[0-7]\b|\btmm[0-7]\b")
 TLS_RE = re.compile(r"\b(?:fs|gs)\b")
 FP_STATE = {"wait", "emms", "ldmxcsr", "stmxcsr", "vldmxcsr", "vstmxcsr", "xgetbv", "xsetbv", "vzeroupper", "vzeroall"}
 PREFIXES = {"lock", "rep", "repe", "repz", "repne", "repnz", "bnd", "notrack", "data16", "addr32"}
+PROBE_SYMBOL_RE = re.compile(r"^(?:__wrap_|__real_|__probe_|probe_|aorta_probe_)")
 class GateError(Exception):
     pass
 def run(*cmd):
@@ -120,6 +121,10 @@ def check_objects(build_dir, kind, names, entry_obj, entry_symbol, linker_symbol
         if not valid:
             problem(issues, name, f"not an x86-64 {kind} object")
         symbols = nm(path)
+        if kind == "elf":
+            for _, _, symbol in symbols:
+                if PROBE_SYMBOL_RE.match(symbol):
+                    problem(issues, name, f"test probe symbol present in normal kernel object: {symbol}")
         if name == entry_obj and not any(kind == "T" and symbol == entry_symbol for _, kind, symbol in symbols):
             problem(issues, name, f"no defined external .text symbol {entry_symbol}")
         for _, symbol_kind, symbol in symbols:
@@ -167,7 +172,9 @@ def check_disasm(path, issues, require_hlt):
         reason = None
         fp_instruction = mnemonic.startswith("f") and mnemonic != "fence"
         fp_instruction = fp_instruction or mnemonic in FP_STATE or mnemonic.startswith(("xsave", "xrstor"))
-        if SYSCALL_RE.search(lower) or (mnemonic == "int" and (len(tokens) < 2 or tokens[1] not in ("3", "0x3"))):
+        if mnemonic == "sti":
+            reason = "sti instruction (interrupts must remain disabled)"
+        elif SYSCALL_RE.search(lower) or (mnemonic == "int" and (len(tokens) < 2 or tokens[1] not in ("3", "0x3"))):
             reason = "syscall/interrupt instruction"
         elif SIMD_RE.search(lower) or fp_instruction:
             reason = "SIMD/FP instruction"
@@ -225,14 +232,22 @@ def check_kernel(path, issues):
             problem(issues, name, f"section {index} invalid type/flags/bounds")
     symbols = nm(path)
     issues.extend(f"{name}: undefined kernel symbol {symbol}" for _, kind, symbol in symbols if kind in ("U", "w", "v"))
+    for _, _, symbol in symbols:
+        if PROBE_SYMBOL_RE.match(symbol):
+            problem(issues, name, f"test probe symbol present: {symbol}")
+    rx = segments[0]
     entries = [address for address, kind, symbol in symbols if symbol == "kernel_main" and kind in ("T", "W") and address is not None]
     if not entries:
         problem(issues, name, "kernel_main global text symbol missing")
     else:
         kernel_main = entries[0]
-        rx = segments[0]
         if entry != kernel_main or not rx["vaddr"] <= kernel_main < rx["vaddr"] + rx["filesz"]:
             problem(issues, name, f"kernel_main {kernel_main:#x} must equal e_entry {entry:#x} in file-backed RX")
+    exception_entries = [address for address, kind, symbol in symbols if symbol == "exception_dispatch" and kind in ("T", "W") and address is not None]
+    if not exception_entries:
+        problem(issues, name, "exception_dispatch global text symbol missing")
+    elif not rx["vaddr"] <= exception_entries[0] < rx["vaddr"] + rx["filesz"]:
+        problem(issues, name, f"exception_dispatch {exception_entries[0]:#x} must be in file-backed RX")
 def main(argv):
     args = [arg for arg in argv[1:] if arg != "--efi-only"]
     efi_only = "--efi-only" in argv[1:]

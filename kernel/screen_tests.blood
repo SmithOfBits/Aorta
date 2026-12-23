@@ -68,6 +68,7 @@ test "hand-encoded font maps boot text and the title probe pixel" {
     assert screen_glyph_index(']') == 39u64
     assert screen_glyph_index(':') == 40u64
     assert screen_glyph_index('?') == 42u64
+    assert screen_glyph_index('#') == 43u64
     assert screen_glyph_index('a') == 42u64
     assert screen_glyph_row(screen_glyph_index(' '), 6u64) == 0x00u8
     assert screen_glyph_row(screen_glyph_index('A'), 0u64) == 0x0Eu8
@@ -96,4 +97,17 @@ test "screen text formats resolution, descriptor count and conventional MiB" {
     let mem_small: [u8; 64] = [0u8; 64]
     let mem_small_len: u64 = screen_format_memory(mut mem_small, 255u64)
     assert screen_bytes_eq(mem_small[0..mem_small_len], b"CONVENTIONAL MEMORY: 0 MIB")
+}
+
+
+test "panic screen renders 0X uppercase hex while serial formatter stays lowercase" {
+    assert screen_glyph_index('X') == 34u64
+    assert screen_glyph_index('F') == 16u64
+    let screen_buf: [u8; 64] = [0u8; 64]
+    let at: u64 = screen_put_bytes(mut screen_buf, 0u64, b"RIP: 0X")
+    let len: u64 = screen_put_hex16(mut screen_buf, at, 0xdead_beef_0123_4567u64)
+    assert screen_bytes_eq(screen_buf[0..len], b"RIP: 0XDEADBEEF01234567")
+    let lower_buf: [u8; 16] = [0u8; 16]
+    let lower_len: u64 = exception_put_hex16_lower(mut lower_buf, 0u64, 0xdead_beef_0123_4567u64)
+    assert screen_bytes_eq(lower_buf[0..lower_len], b"deadbeef01234567")
 }

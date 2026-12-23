@@ -1,0 +1,437 @@
+/// Pure host tests for Aorta CPU table descriptor encoding, storage bounds,
+/// exception frame layout/decoding, name mapping and serial line formatting.
+namespace aorta;
+
+priv fn cpu_test_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn cpu_test_peek_u8(base: u64, offset: u64) -> u8 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u8>(base).byte_add(offset).read()
+}
+
+priv fn cpu_test_poke_u8(base: u64, offset: u64, value: u8) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u8>(base).byte_add(offset).write(value)
+}
+
+priv fn cpu_test_peek_u16(base: u64, offset: u64) -> u16 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u16>(base + offset).read()
+}
+
+priv fn cpu_test_peek_u32(base: u64, offset: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(base + offset).read()
+}
+
+priv fn cpu_test_peek_u64(base: u64, offset: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(base + offset).read()
+}
+
+priv fn cpu_test_poke_u64(base: u64, offset: u64, value: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(base + offset).write(value)
+}
+
+priv fn cpu_test_fill_bytes(base: u64, len: u64, value: u8) needs { std.Unsafe } {
+    let i: u64 = 0u64
+    while i < len {
+        cpu_test_poke_u8(base, i, value)
+        i += 1u64
+    }
+}
+
+priv fn cpu_test_frame_value(index: u64) -> u64 {
+    0xA500000000000000u64 + index * 0x1111u64
+}
+
+test "cpu tables constants and descriptor encodings match x86-64 layouts" {
+    assert CPU_TABLE_GDT_OFFSET == 0u64 && CPU_TABLE_GDT_BYTES == 40u64
+    assert CPU_TABLE_TSS_OFFSET == 48u64 && CPU_TABLE_TSS_BYTES == 104u64 && CPU_TABLE_TSS_LIMIT == 103u64
+    assert CPU_TABLE_INFO_OFFSET == 152u64 && CPU_TABLE_GUARD_OFFSET == 160u64
+    assert CPU_TABLE_IDT_OFFSET == 4096u64 && CPU_TABLE_IDT_ENTRIES == 256u64
+    assert CPU_TABLE_IDT_ENTRY_BYTES == 16u64 && CPU_TABLE_IDT_BYTES == 4096u64
+    assert CPU_TABLE_IST_OFFSET == 8192u64 && CPU_TABLE_IST_BYTES == 16384u64
+    assert CPU_TABLE_TOTAL_BYTES == 24576u64
+    assert CPU_TABLE_IDT_OFFSET + CPU_TABLE_IDT_BYTES == CPU_TABLE_IST_OFFSET
+    assert CPU_TABLE_IST_OFFSET + CPU_TABLE_IST_BYTES == CPU_TABLE_TOTAL_BYTES
+    assert CPU_GDT_NULL == 0u64
+    assert CPU_GDT_CODE == 0x00af9b000000ffffu64
+    assert CPU_GDT_DATA == 0x00cf93000000ffffu64
+    assert CPU_SELECTOR_CS == 8u64 && CPU_SELECTOR_DATA == 16u64 && CPU_SELECTOR_TSS == 24u64
+
+    let tables: u64 = 0x0200_3000u64
+    let tss: u64 = tables + 48u64
+    let low: u64 = cpu_tss_descriptor_low(tables)
+    assert (low & 0xffffu64) == 103u64
+    assert ((low >> 16u64) & 0xffffffu64) == (tss & 0xffffffu64)
+    assert ((low >> 40u64) & 0xffu64) == 0x89u64
+    assert ((low >> 48u64) & 0xfu64) == 0u64
+    assert ((low >> 52u64) & 0xfu64) == 0u64
+    assert ((low >> 56u64) & 0xffu64) == ((tss >> 24u64) & 0xffu64)
+    assert cpu_tss_descriptor_high(tables) == ((tss >> 32u64) & 0xffffffffu64)
+
+    let high_tables: u64 = 0x0000_0012_3450_0000u64
+    let high_tss: u64 = high_tables + 48u64
+    assert ((cpu_tss_descriptor_low(high_tables) >> 56u64) & 0xffu64) == ((high_tss >> 24u64) & 0xffu64)
+    assert cpu_tss_descriptor_high(high_tables) == ((high_tss >> 32u64) & 0xffffffffu64)
+
+    assert cpu_idt_ist_for_vector(0u64) == 0u64
+    assert cpu_idt_ist_for_vector(8u64) == 1u64
+    assert cpu_idt_ist_for_vector(255u64) == 0u64
+    let handler: u64 = 0x0000_0012_3400_5678u64
+    let idt_low: u64 = cpu_idt_entry_low(handler, 1u64)
+    assert (idt_low & 0xffffu64) == 0x5678u64
+    assert ((idt_low >> 16u64) & 0xffffu64) == 8u64
+    assert ((idt_low >> 32u64) & 0xffu64) == 1u64
+    assert ((idt_low >> 40u64) & 0xffu64) == 0x8eu64
+    assert ((idt_low >> 48u64) & 0xffffu64) == 0x3400u64
+    assert cpu_idt_entry_high(handler) == 0x0000_0012u64
+}
+
+test "cpu table builder encodes GDT TSS IDT info guard and bounds" {
+    provide { std.Unsafe } {
+        let arena: std.arena.SlabArena = std.arena.SlabArena.with_min_bytes(0x10000u64)
+        let tables: u64 = arena.alloc_bytes(CPU_TABLE_TOTAL_BYTES, 4096u64)
+        let stubs: u64 = arena.alloc_bytes(CPU_STUB_BYTES, 8u64)
+        cpu_test_fill_bytes(tables, CPU_TABLE_TOTAL_BYTES, 0xAAu8)
+        let i: u64 = 0u64
+        while i < 256u64 {
+            cpu_test_poke_u64(stubs, i * 8u64, 0x0000_0000_0200_0040u64 + i * 0x100u64)
+            i += 1u64
+        }
+        let info: u64 = 0x0012_3000u64
+        assert cpu_build_tables(tables, info, stubs)
+        assert !cpu_build_tables(tables + 8u64, info, stubs)
+        assert !cpu_build_tables(tables, info, stubs + 4u64)
+        assert !cpu_build_tables(0u64, info, stubs)
+
+        // GDT: 40 bytes plus zero padding through offset 47.
+        assert cpu_test_peek_u64(tables, 0u64) == CPU_GDT_NULL
+        assert cpu_test_peek_u64(tables, 8u64) == CPU_GDT_CODE
+        assert cpu_test_peek_u64(tables, 16u64) == CPU_GDT_DATA
+        assert cpu_test_peek_u64(tables, 24u64) == cpu_tss_descriptor_low(tables)
+        assert cpu_test_peek_u64(tables, 32u64) == cpu_tss_descriptor_high(tables)
+        assert cpu_test_peek_u64(tables, 40u64) == 0u64
+
+        // TSS: 104 zeroed bytes, IST1 qword at +36 as aligned u32 halves, io map base at +102.
+        let tss: u64 = tables + 48u64
+        let z: u64 = 0u64
+        while z < 32u64 {
+            assert cpu_test_peek_u8(tss, z) == 0u8
+            z += 1u64
+        }
+        let ist1: u64 = tables + 24576u64
+        assert cpu_test_peek_u32(tss, 36u64) == (ist1 & 0xffffffffu64).to_u32()
+        assert cpu_test_peek_u32(tss, 40u64) == ((ist1 >> 32u64) & 0xffffffffu64).to_u32()
+        let t: u64 = 44u64
+        while t < 102u64 {
+            assert cpu_test_peek_u8(tss, t) == 0u8
+            t += 1u64
+        }
+        assert cpu_test_peek_u16(tss, 102u64) == 104u16
+        assert cpu_test_peek_u8(tss, 103u64) == 0u8
+        assert cpu_test_peek_u64(tables, 152u64) == info
+        assert cpu_test_peek_u64(tables, 160u64) == 0u64
+        assert cpu_test_peek_u8(tables, 168u64) == 0xAAu8
+
+        // All 256 IDT entries share CS 8/type 0x8e and use IST1 only for vector 8.
+        let index: u64 = 0u64
+        while index < 256u64 {
+            let handler: u64 = 0x0000_0000_0200_0040u64 + index * 0x100u64
+            let entry: u64 = tables + 4096u64 + index * 16u64
+            assert cpu_test_peek_u64(entry, 0u64) == cpu_idt_entry_low(handler, cpu_idt_ist_for_vector(index))
+            assert cpu_test_peek_u64(entry, 8u64) == cpu_idt_entry_high(handler)
+            let ist: u64 = (cpu_test_peek_u64(entry, 0u64) >> 32u64) & 0xffu64
+            if index == 8u64 { assert ist == 1u64 } else { assert ist == 0u64 }
+            assert ((cpu_test_peek_u64(entry, 0u64) >> 16u64) & 0xffffu64) == 8u64
+            assert ((cpu_test_peek_u64(entry, 0u64) >> 40u64) & 0xffu64) == 0x8eu64
+            assert (cpu_test_peek_u64(entry, 8u64) >> 32u64) == 0u64
+            index += 1u64
+        }
+        // Dedicated IST stack storage remains outside the GDT/TSS/IDT writes.
+        assert cpu_test_peek_u8(tables, 8192u64) == 0xAAu8
+        assert cpu_test_peek_u8(tables, 24575u64) == 0xAAu8
+        arena.free()
+    }
+}
+
+test "cpu tables storage bounds require kernel span and actual linked BSS" {
+    let total: u64 = CPU_TABLE_TOTAL_BYTES
+    let kb: u64 = 0x0200_0000u64
+    let bss0: u64 = 0x0200_4000u64
+    let bss1: u64 = bss0 + total
+    assert cpu_tables_storage_ok_bounds(kb, 0x10000u64, bss0, bss1, bss0)
+    assert cpu_tables_storage_ok_bounds(kb, 0x4000u64 + total, bss0, bss1, bss0)
+    assert cpu_tables_in_bss_bounds(bss0, bss1, bss0)
+
+    assert !cpu_tables_storage_ok_bounds(kb, 0x10000u64, bss0, bss1, 0u64)
+    assert !cpu_tables_storage_ok_bounds(kb, 0x10000u64, bss0, bss1, bss0 + 1u64)
+    assert !cpu_tables_storage_ok_bounds(kb, 0x10000u64, bss0, bss1, bss0 - 0x1000u64)
+    assert !cpu_tables_storage_ok_bounds(kb, 0x4fffu64, bss0, bss1, bss0)
+    assert !cpu_tables_storage_ok_bounds(kb, 0x4000u64 + total - 1u64, bss0, bss1, bss0)
+    assert !cpu_tables_storage_ok_bounds(kb, 0x10000u64, bss0, bss1 - 1u64, bss0)
+    assert !cpu_tables_storage_ok_bounds(kb, 0x10000u64, 0u64, bss1, bss0)
+    assert !cpu_tables_storage_ok_bounds(kb, 0x10000u64, bss0, bss0, bss0)
+    assert !cpu_tables_in_bss_bounds(bss0, bss1, bss1)
+}
+
+test "exception frame reader uses the 24-qword layout and leaves it unchanged" {
+    provide { std.Unsafe } {
+        let arena: std.arena.SlabArena = std.arena.SlabArena.with_min_bytes(0x10000u64)
+        let frame: u64 = arena.alloc_bytes(EXC_FRAME_BYTES, 8u64)
+        assert EXC_FRAME_CR2 == 0u64 && EXC_FRAME_R15 == 8u64 && EXC_FRAME_R14 == 16u64
+        assert EXC_FRAME_R13 == 24u64 && EXC_FRAME_R12 == 32u64 && EXC_FRAME_R11 == 40u64
+        assert EXC_FRAME_R10 == 48u64 && EXC_FRAME_R9 == 56u64 && EXC_FRAME_R8 == 64u64
+        assert EXC_FRAME_RBP == 72u64 && EXC_FRAME_RDI == 80u64 && EXC_FRAME_RSI == 88u64
+        assert EXC_FRAME_RDX == 96u64 && EXC_FRAME_RCX == 104u64 && EXC_FRAME_RBX == 112u64
+        assert EXC_FRAME_RAX == 120u64 && EXC_FRAME_VECTOR == 128u64 && EXC_FRAME_HAS_ERROR == 136u64
+        assert EXC_FRAME_ERROR == 144u64 && EXC_FRAME_RIP == 152u64 && EXC_FRAME_CS == 160u64
+        assert EXC_FRAME_RFLAGS == 168u64 && EXC_FRAME_RSP == 176u64 && EXC_FRAME_SS == 184u64
+        assert EXC_FRAME_BYTES == 192u64
+
+        let i: u64 = 0u64
+        while i < 24u64 {
+            cpu_test_poke_u64(frame, i * 8u64, cpu_test_frame_value(i))
+            i += 1u64
+        }
+        let cr2: u64 = 0x0000_7fff_dead_beefu64
+        let vector: u64 = 14u64
+        let has_error: u64 = 1u64
+        let error: u64 = 0x0000_0000_0000_0007u64
+        let rip: u64 = 0xffff_ffff_8100_1234u64
+        let cs: u64 = 8u64
+        let rflags: u64 = 0x0000_0000_0001_0202u64
+        cpu_test_poke_u64(frame, EXC_FRAME_CR2, cr2)
+        cpu_test_poke_u64(frame, EXC_FRAME_VECTOR, vector)
+        cpu_test_poke_u64(frame, EXC_FRAME_HAS_ERROR, has_error)
+        cpu_test_poke_u64(frame, EXC_FRAME_ERROR, error)
+        cpu_test_poke_u64(frame, EXC_FRAME_RIP, rip)
+        cpu_test_poke_u64(frame, EXC_FRAME_CS, cs)
+        cpu_test_poke_u64(frame, EXC_FRAME_RFLAGS, rflags)
+
+        let info = ExceptionInfo {
+            cr2: 0u64,
+            vector: 0u64,
+            has_error: 0u64,
+            error: 0u64,
+            rip: 0u64,
+            cs: 0u64,
+            rflags: 0u64,
+        }
+        assert exception_frame_decode(frame, mut info)
+        assert info.cr2 == cr2 && info.vector == vector && info.has_error == has_error
+        assert info.error == error && info.rip == rip && info.cs == cs && info.rflags == rflags
+        // The CPU frame must not be modified by decoding.
+        i = 0u64
+        while i < 24u64 {
+            let offset: u64 = i * 8u64
+            let expected: u64 = if offset == EXC_FRAME_CR2 { cr2 }
+                else if offset == EXC_FRAME_VECTOR { vector }
+                else if offset == EXC_FRAME_HAS_ERROR { has_error }
+                else if offset == EXC_FRAME_ERROR { error }
+                else if offset == EXC_FRAME_RIP { rip }
+                else if offset == EXC_FRAME_CS { cs }
+                else if offset == EXC_FRAME_RFLAGS { rflags }
+                else { cpu_test_frame_value(i) }
+            assert cpu_test_peek_u64(frame, offset) == expected
+            i += 1u64
+        }
+        let untouched = ExceptionInfo {
+            cr2: 0x1111u64,
+            vector: 0x2222u64,
+            has_error: 0x3333u64,
+            error: 0x4444u64,
+            rip: 0x5555u64,
+            cs: 0x6666u64,
+            rflags: 0x7777u64,
+        }
+        assert !exception_frame_decode(0u64, mut untouched)
+        assert !exception_frame_decode(frame + 1u64, mut untouched)
+        assert !exception_frame_decode(std.u64.MAX - 7u64, mut untouched)
+        assert untouched.cr2 == 0x1111u64 && untouched.vector == 0x2222u64
+        assert untouched.has_error == 0x3333u64 && untouched.error == 0x4444u64
+        assert untouched.rip == 0x5555u64 && untouched.cs == 0x6666u64 && untouched.rflags == 0x7777u64
+        arena.free()
+    }
+}
+
+priv fn cpu_test_name_is(vector: u64, expected: [u8]) -> bool {
+    let buf: [u8; 16] = [0u8; 16]
+    let len: u64 = exception_put_name(mut buf, 0u64, vector)
+    len == expected.len() && cpu_test_bytes_eq(buf[0..len], expected)
+}
+
+test "exception names cover vectors 0-31 with an unexpected fallback" {
+    assert cpu_test_name_is(0u64, b"#DE")
+    assert cpu_test_name_is(1u64, b"#DB")
+    assert cpu_test_name_is(2u64, b"NMI")
+    assert cpu_test_name_is(3u64, b"#BP")
+    assert cpu_test_name_is(6u64, b"#UD")
+    assert cpu_test_name_is(8u64, b"#DF")
+    assert cpu_test_name_is(13u64, b"#GP")
+    assert cpu_test_name_is(14u64, b"#PF")
+    assert cpu_test_name_is(15u64, b"RESERVED")
+    assert cpu_test_name_is(16u64, b"#MF")
+    assert cpu_test_name_is(21u64, b"#CP")
+    assert cpu_test_name_is(22u64, b"RESERVED")
+    assert cpu_test_name_is(27u64, b"RESERVED")
+    assert cpu_test_name_is(28u64, b"#HV")
+    assert cpu_test_name_is(29u64, b"#VC")
+    assert cpu_test_name_is(30u64, b"#SX")
+    assert cpu_test_name_is(31u64, b"RESERVED")
+    assert cpu_test_name_is(32u64, b"UNKNOWN")
+    assert cpu_test_name_is(std.u64.MAX, b"UNKNOWN")
+}
+
+priv fn cpu_test_format_serial(mut out: [u8], info: ExceptionInfo, handled: bool) -> u64 {
+    let at: u64 = exception_put_prefix(mut out, handled, info.vector)
+    at = screen_put_bytes(mut out, at, EXCEPTION_LABEL_NAME)
+    at = exception_put_name(mut out, at, info.vector)
+    at = exception_put_field(mut out, at, EXCEPTION_LABEL_RIP, info.rip)
+    at = exception_put_field(mut out, at, EXCEPTION_LABEL_CS, info.cs)
+    at = exception_put_field(mut out, at, EXCEPTION_LABEL_RFLAGS, info.rflags)
+    if exception_has_error(info.has_error) {
+        at = exception_put_field(mut out, at, EXCEPTION_LABEL_ERROR, info.error)
+    }
+    if exception_has_cr2(info.vector) {
+        at = exception_put_field(mut out, at, EXCEPTION_LABEL_CR2, info.cr2)
+    }
+    screen_put_bytes(mut out, at, EXCEPTION_SERIAL_EOL)
+}
+
+test "exception serial formatting is exact for breakpoint, fault, error and cr2 lines" {
+    assert cpu_test_bytes_eq(EXCEPTION_SERIAL_EOL, b"\r\n")
+    assert !exception_has_error(0u64) && exception_has_error(1u64)
+    assert exception_has_cr2(14u64) && !exception_has_cr2(13u64)
+
+    let bp = ExceptionInfo {
+        cr2: 0u64,
+        vector: 3u64,
+        has_error: 0u64,
+        error: 0u64,
+        rip: 0x0000_0000_0200_1abcu64,
+        cs: 8u64,
+        rflags: 0x0000_0000_0000_0246u64,
+    }
+    let buf: [u8; 192] = [0u8; 192]
+    let len: u64 = cpu_test_format_serial(mut buf, bp, true)
+    assert cpu_test_bytes_eq(
+        buf[0..len],
+        b"AORTA-EXCEPTION:VECTOR=3 NAME=#BP RIP=0x0000000002001abc CS=0x0000000000000008 RFLAGS=0x0000000000000246\r\n",
+    )
+
+    let ud = ExceptionInfo {
+        cr2: 0u64,
+        vector: 6u64,
+        has_error: 0u64,
+        error: 0u64,
+        rip: 0xffff_ffff_8100_1234u64,
+        cs: 8u64,
+        rflags: 0x0000_0000_0001_0002u64,
+    }
+    let ud_buf: [u8; 192] = [0u8; 192]
+    let ud_len: u64 = cpu_test_format_serial(mut ud_buf, ud, false)
+    assert cpu_test_bytes_eq(
+        ud_buf[0..ud_len],
+        b"AORTA:PANIC:VECTOR=6 NAME=#UD RIP=0xffffffff81001234 CS=0x0000000000000008 RFLAGS=0x0000000000010002\r\n",
+    )
+
+    let gp = ExceptionInfo {
+        cr2: 0u64,
+        vector: 13u64,
+        has_error: 1u64,
+        error: 0x0000_0000_0000_1234u64,
+        rip: 0x0000_0000_0200_2000u64,
+        cs: 8u64,
+        rflags: 0x0000_0000_0000_0046u64,
+    }
+    let gp_buf: [u8; 192] = [0u8; 192]
+    let gp_len: u64 = cpu_test_format_serial(mut gp_buf, gp, false)
+    assert cpu_test_bytes_eq(
+        gp_buf[0..gp_len],
+        b"AORTA:PANIC:VECTOR=13 NAME=#GP RIP=0x0000000002002000 CS=0x0000000000000008 RFLAGS=0x0000000000000046 ERROR=0x0000000000001234\r\n",
+    )
+
+    // ERROR depends only on has_error, not on a vector special case.
+    let gp_noerr = ExceptionInfo {
+        cr2: 0u64,
+        vector: 13u64,
+        has_error: 0u64,
+        error: 0x0000_0000_0000_abcdu64,
+        rip: 0x0000_0000_0200_2000u64,
+        cs: 8u64,
+        rflags: 0u64,
+    }
+    let gp_ne_buf: [u8; 192] = [0u8; 192]
+    let gp_ne_len: u64 = cpu_test_format_serial(mut gp_ne_buf, gp_noerr, false)
+    assert cpu_test_bytes_eq(
+        gp_ne_buf[0..gp_ne_len],
+        b"AORTA:PANIC:VECTOR=13 NAME=#GP RIP=0x0000000002002000 CS=0x0000000000000008 RFLAGS=0x0000000000000000\r\n",
+    )
+
+    let error_zero = ExceptionInfo {
+        cr2: 0u64,
+        vector: 6u64,
+        has_error: 1u64,
+        error: 0u64,
+        rip: 0x0000_0000_0200_2100u64,
+        cs: 8u64,
+        rflags: 0u64,
+    }
+    let ez_buf: [u8; 192] = [0u8; 192]
+    let ez_len: u64 = cpu_test_format_serial(mut ez_buf, error_zero, false)
+    assert cpu_test_bytes_eq(
+        ez_buf[0..ez_len],
+        b"AORTA:PANIC:VECTOR=6 NAME=#UD RIP=0x0000000002002100 CS=0x0000000000000008 RFLAGS=0x0000000000000000 ERROR=0x0000000000000000\r\n",
+    )
+
+    let pf = ExceptionInfo {
+        cr2: 0x0000_0000_dead_beefu64,
+        vector: 14u64,
+        has_error: 1u64,
+        error: 0x0000_0000_0000_0005u64,
+        rip: 0x0000_0000_0200_3000u64,
+        cs: 8u64,
+        rflags: 0x0000_0000_0000_0046u64,
+    }
+    let pf_buf: [u8; 192] = [0u8; 192]
+    let pf_len: u64 = cpu_test_format_serial(mut pf_buf, pf, false)
+    assert cpu_test_bytes_eq(
+        pf_buf[0..pf_len],
+        b"AORTA:PANIC:VECTOR=14 NAME=#PF RIP=0x0000000002003000 CS=0x0000000000000008 RFLAGS=0x0000000000000046 ERROR=0x0000000000000005 CR2=0x00000000deadbeef\r\n",
+    )
+
+    let pf_noerr = ExceptionInfo {
+        cr2: 0x0000_0000_1234_5678u64,
+        vector: 14u64,
+        has_error: 0u64,
+        error: 0x0000_0000_0000_0005u64,
+        rip: 0x0000_0000_0200_3000u64,
+        cs: 8u64,
+        rflags: 0u64,
+    }
+    let pfn_buf: [u8; 192] = [0u8; 192]
+    let pfn_len: u64 = cpu_test_format_serial(mut pfn_buf, pf_noerr, false)
+    assert cpu_test_bytes_eq(
+        pfn_buf[0..pfn_len],
+        b"AORTA:PANIC:VECTOR=14 NAME=#PF RIP=0x0000000002003000 CS=0x0000000000000008 RFLAGS=0x0000000000000000 CR2=0x0000000012345678\r\n",
+    )
+
+    let odd = ExceptionInfo {
+        cr2: 0u64,
+        vector: 255u64,
+        has_error: 0u64,
+        error: 0u64,
+        rip: 0u64,
+        cs: 0u64,
+        rflags: 0u64,
+    }
+    let odd_buf: [u8; 192] = [0u8; 192]
+    let odd_len: u64 = cpu_test_format_serial(mut odd_buf, odd, false)
+    assert cpu_test_bytes_eq(
+        odd_buf[0..odd_len],
+        b"AORTA:PANIC:VECTOR=255 NAME=UNKNOWN RIP=0x0000000000000000 CS=0x0000000000000000 RFLAGS=0x0000000000000000\r\n",
+    )
+}

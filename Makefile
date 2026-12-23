@@ -21,7 +21,8 @@ KERNEL_OBJ := $(BUILD_DIR)/kernel.o
 KERNEL_IO_OBJ := $(BUILD_DIR)/io.o
 SCREEN_OBJ := $(BUILD_DIR)/screen.o
 KERNEL_EXTRA_OBJ := $(BUILD_DIR)/kernel-extras.o
-KERNEL_OBJS := $(KERNEL_OBJ) $(KERNEL_IO_OBJ) $(SCREEN_OBJ) $(KERNEL_EXTRA_OBJ)
+EXCEPTIONS_OBJ := $(BUILD_DIR)/exceptions.o
+KERNEL_OBJS := $(KERNEL_OBJ) $(KERNEL_IO_OBJ) $(SCREEN_OBJ) $(KERNEL_EXTRA_OBJ) $(EXCEPTIONS_OBJ)
 EFI := $(BUILD_DIR)/BOOTX64.EFI
 MAP := $(BUILD_DIR)/BOOTX64.map
 KERNEL := $(BUILD_DIR)/aorta.elf
@@ -50,7 +51,7 @@ $(KERNEL_OBJ): package.blood $(BLOOD_SHARED) $(BLOOD_KERNEL) tools/codegen.py to
 $(EFI_IO_OBJ) $(HANDOFF_OBJ): $(BUILD_DIR)/%.obj: arch/x86_64/%.asm tools/host-env.sh Makefile | $(BUILD_DIR)
 	$(HOST_ENV) nasm -f win64 $< -o $@
 
-$(KERNEL_IO_OBJ) $(SCREEN_OBJ): $(BUILD_DIR)/%.o: arch/x86_64/%.asm tools/host-env.sh Makefile | $(BUILD_DIR)
+$(KERNEL_IO_OBJ) $(SCREEN_OBJ) $(EXCEPTIONS_OBJ): $(BUILD_DIR)/%.o: arch/x86_64/%.asm tools/host-env.sh Makefile | $(BUILD_DIR)
 	$(HOST_ENV) nasm -f elf64 $< -o $@
 
 $(KERNEL_EXTRA_OBJ): arch/x86_64/kernel.asm tools/host-env.sh Makefile | $(BUILD_DIR)
