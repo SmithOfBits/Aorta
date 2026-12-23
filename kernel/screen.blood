@@ -1,0 +1,396 @@
+/// Framebuffer boot screen for Aorta's x86-64 kernel.
+///
+/// Everything rendered here is built in Blood: layout, palette, decimal
+/// formatting, clipping and a hand-encoded 5x7 bitmap font. The only external
+/// dependency is the volatile pixel service backed by `arch/x86_64/screen.asm`.
+/// No heap, TLS, SIMD, libc or firmware services are used.
+namespace aorta;
+
+priv const SCREEN_BYTES_PER_PIXEL: u64 = 4u64
+priv const SCREEN_PAGE_MIB_DIVISOR: u64 = 256u64
+
+/// Dark slate background, muted red title accent, pale high-contrast text.
+priv const SCREEN_BG_R: u8 = 10u8
+priv const SCREEN_BG_G: u8 = 12u8
+priv const SCREEN_BG_B: u8 = 18u8
+priv const SCREEN_TITLE_R: u8 = 208u8
+priv const SCREEN_TITLE_G: u8 = 76u8
+priv const SCREEN_TITLE_B: u8 = 76u8
+priv const SCREEN_TEXT_R: u8 = 232u8
+priv const SCREEN_TEXT_G: u8 = 235u8
+priv const SCREEN_TEXT_B: u8 = 240u8
+
+/// Hand-designed 5x7 font, one byte per row. Bit 4 is the leftmost column,
+/// bit 0 the rightmost. Glyph order: space, 0-9, A-Z, '-', '[', ']', ':', '.', '?'.
+priv const SCREEN_FONT_ROWS: u64 = 7u64
+priv const SCREEN_FONT_COLS: u64 = 5u64
+priv const SCREEN_FONT_GLYPH_QUESTION: u64 = 42u64
+priv const SCREEN_FONT_DATA: [u8; 301] = [
+    // 0: space
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    // 1: 0
+    0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E,
+    // 2: 1
+    0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E,
+    // 3: 2
+    0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F,
+    // 4: 3
+    0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E,
+    // 5: 4
+    0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02,
+    // 6: 5
+    0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E,
+    // 7: 6
+    0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E,
+    // 8: 7
+    0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08,
+    // 9: 8
+    0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E,
+    // 10: 9
+    0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C,
+    // 11: A
+    0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11,
+    // 12: B
+    0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E,
+    // 13: C
+    0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E,
+    // 14: D
+    0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E,
+    // 15: E
+    0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F,
+    // 16: F
+    0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10,
+    // 17: G
+    0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F,
+    // 18: H
+    0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11,
+    // 19: I
+    0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E,
+    // 20: J
+    0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C,
+    // 21: K
+    0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11,
+    // 22: L
+    0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F,
+    // 23: M
+    0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11,
+    // 24: N
+    0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11,
+    // 25: O
+    0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E,
+    // 26: P
+    0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10,
+    // 27: Q
+    0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D,
+    // 28: R
+    0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11,
+    // 29: S
+    0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E,
+    // 30: T
+    0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04,
+    // 31: U
+    0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E,
+    // 32: V
+    0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04,
+    // 33: W
+    0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A,
+    // 34: X
+    0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11,
+    // 35: Y
+    0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04,
+    // 36: Z
+    0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F,
+    // 37: -
+    0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00,
+    // 38: [
+    0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E,
+    // 39: ]
+    0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E,
+    // 40: :
+    0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00,
+    // 41: .
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x04,
+    // 42: ?
+    0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04,
+]
+
+priv const SCREEN_CHAR_ADVANCE: u64 = 6u64
+priv const SCREEN_LINE_ADVANCE: u64 = 10u64
+priv const SCREEN_LINE_COUNT: u64 = 14u64
+priv const SCREEN_MARGIN_X: u64 = 40u64
+priv const SCREEN_MARGIN_Y: u64 = 32u64
+priv const SCREEN_SCALE_LARGE: u64 = 3u64
+priv const SCREEN_SCALE_SMALL: u64 = 2u64
+
+priv const SCREEN_LINE_TITLE: u64 = 0u64
+priv const SCREEN_LINE_SUBTITLE: u64 = 1u64
+priv const SCREEN_LINE_KERNEL_ENTRY: u64 = 3u64
+priv const SCREEN_LINE_BOOT_PROTOCOL: u64 = 4u64
+priv const SCREEN_LINE_SERIAL_OUTPUT: u64 = 5u64
+priv const SCREEN_LINE_FRAMEBUFFER: u64 = 6u64
+priv const SCREEN_LINE_MEMORY_MAP: u64 = 7u64
+priv const SCREEN_LINE_RESOLUTION: u64 = 9u64
+priv const SCREEN_LINE_DESCRIPTORS: u64 = 10u64
+priv const SCREEN_LINE_CONVENTIONAL: u64 = 11u64
+priv const SCREEN_LINE_BOOT_COMPLETE: u64 = 13u64
+
+priv const SCREEN_TITLE_TEXT: [u8; 5] = b"AORTA"
+priv const SCREEN_SUBTITLE_TEXT: [u8; 30] = b"X86-64 KERNEL WRITTEN IN BLOOD"
+priv const SCREEN_KERNEL_ENTRY_TEXT: [u8; 17] = b"[OK] KERNEL ENTRY"
+priv const SCREEN_BOOT_PROTOCOL_TEXT: [u8; 18] = b"[OK] BOOT PROTOCOL"
+priv const SCREEN_SERIAL_OUTPUT_TEXT: [u8; 18] = b"[OK] SERIAL OUTPUT"
+priv const SCREEN_FRAMEBUFFER_TEXT: [u8; 16] = b"[OK] FRAMEBUFFER"
+priv const SCREEN_MEMORY_MAP_TEXT: [u8; 15] = b"[OK] MEMORY MAP"
+priv const SCREEN_BOOT_COMPLETE_TEXT: [u8; 18] = b"[OK] BOOT COMPLETE"
+
+/// Volatile 32-bit framebuffer access supplied by the kernel entry point.
+/// Addresses are byte addresses; the kernel links `arch/x86_64/screen.asm`.
+priv extern service Video {
+    fn store_u32(addr: u64, value: u32) = "aorta_video_store_u32";
+    fn fill_u32(addr: u64, count: u64, value: u32) = "aorta_video_fill_u32";
+    fn load_u32(addr: u64) -> u32 = "aorta_video_load_u32";
+}
+
+priv fn screen_min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn screen_max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+/// Pack 8-bit RGB channels for pixel_format 0 (memory bytes R,G,B,0) or
+/// 1 (memory bytes B,G,R,0) on little-endian x86-64.
+priv fn screen_pack_color(pixel_format: u64, r: u8, g: u8, b: u8) -> u32 {
+    let red: u32 = r.to_u32()
+    let green: u32 = g.to_u32()
+    let blue: u32 = b.to_u32()
+    if pixel_format == 0u64 {
+        red | (green << 8u32) | (blue << 16u32)
+    } else {
+        blue | (green << 8u32) | (red << 16u32)
+    }
+}
+
+/// Byte address of a visible pixel using the framebuffer's padded stride.
+/// Callers validate geometry first and keep x < width, y < height.
+priv fn screen_pixel_address(info: BootInfo, x: u64, y: u64) -> u64 {
+    info.fb_base + (y * info.stride + x) * SCREEN_BYTES_PER_PIXEL
+}
+
+priv fn screen_glyph_index(ch: u8) -> u64 {
+    if ch == ' ' {
+        return 0u64
+    }
+    if ch >= '0' && ch <= '9' {
+        return (ch - '0').to_u64() + 1u64
+    }
+    if ch >= 'A' && ch <= 'Z' {
+        return (ch - 'A').to_u64() + 11u64
+    }
+    if ch == '-' {
+        return 37u64
+    }
+    if ch == '[' {
+        return 38u64
+    }
+    if ch == ']' {
+        return 39u64
+    }
+    if ch == ':' {
+        return 40u64
+    }
+    if ch == '.' {
+        return 41u64
+    }
+    SCREEN_FONT_GLYPH_QUESTION
+}
+
+priv fn screen_glyph_row(glyph: u64, row: u64) -> u8 {
+    SCREEN_FONT_DATA[glyph * SCREEN_FONT_ROWS + row]
+}
+
+priv fn screen_put_byte(mut out: [u8], at: u64, ch: u8) -> u64 {
+    if at < out.len() {
+        out[at] = ch
+        return at + 1u64
+    }
+    at
+}
+
+priv fn screen_put_bytes(mut out: [u8], at: u64, text: [u8]) -> u64 {
+    let cursor: u64 = at
+    for ch in text {
+        cursor = screen_put_byte(mut out, cursor, ch)
+    }
+    cursor
+}
+
+priv fn screen_put_u64(mut out: [u8], at: u64, value: u64) -> u64 {
+    if value == 0u64 {
+        return screen_put_byte(mut out, at, '0')
+    }
+    let digits: [u8; 20] = [0u8; 20]
+    let n: u64 = value
+    let count: u64 = 0u64
+    while n > 0u64 && count < digits.len() {
+        let digit: u8 = (n % 10u64).to_u8()
+        digits[count] = '0' + digit
+        count += 1u64
+        n /= 10u64
+    }
+    let cursor: u64 = at
+    let i: u64 = count
+    while i > 0u64 {
+        i -= 1u64
+        cursor = screen_put_byte(mut out, cursor, digits[i])
+    }
+    cursor
+}
+
+/// "RESOLUTION: <width> X <height>"
+priv fn screen_format_resolution(mut out: [u8], width: u64, height: u64) -> u64 {
+    let at: u64 = screen_put_bytes(mut out, 0u64, b"RESOLUTION: ")
+    at = screen_put_u64(mut out, at, width)
+    at = screen_put_bytes(mut out, at, b" X ")
+    screen_put_u64(mut out, at, height)
+}
+
+/// "MEMORY MAP: <count> DESCRIPTORS"
+priv fn screen_format_memory_map(mut out: [u8], count: u64) -> u64 {
+    let at: u64 = screen_put_bytes(mut out, 0u64, b"MEMORY MAP: ")
+    at = screen_put_u64(mut out, at, count)
+    screen_put_bytes(mut out, at, b" DESCRIPTORS")
+}
+
+/// "CONVENTIONAL MEMORY: <pages / 256> MIB" (4096-byte pages, whole MiB).
+priv fn screen_format_memory(mut out: [u8], pages: u64) -> u64 {
+    let at: u64 = screen_put_bytes(mut out, 0u64, b"CONVENTIONAL MEMORY: ")
+    at = screen_put_u64(mut out, at, pages / SCREEN_PAGE_MIB_DIVISOR)
+    screen_put_bytes(mut out, at, b" MIB")
+}
+
+/// Whether the block of `max_chars` at `scale` fits inside the margins.
+priv fn screen_layout_fits(info: BootInfo, scale: u64, max_chars: u64) -> bool {
+    if max_chars == 0u64 || scale == 0u64 {
+        return false
+    }
+    let text_width: u64 = (max_chars * SCREEN_CHAR_ADVANCE - 1u64) * scale
+    let text_height: u64 = ((SCREEN_LINE_COUNT - 1u64) * SCREEN_LINE_ADVANCE + SCREEN_FONT_ROWS) * scale
+    text_width + SCREEN_MARGIN_X * 2u64 <= info.width &&
+        text_height + SCREEN_MARGIN_Y * 2u64 <= info.height
+}
+
+/// Largest clean pixel scale in 2..3 that fits, or 0 if neither does.
+priv fn screen_choose_scale(info: BootInfo, max_chars: u64) -> u64 {
+    if screen_layout_fits(info, SCREEN_SCALE_LARGE, max_chars) {
+        return SCREEN_SCALE_LARGE
+    }
+    if screen_layout_fits(info, SCREEN_SCALE_SMALL, max_chars) {
+        return SCREEN_SCALE_SMALL
+    }
+    0u64
+}
+
+/// Paint one glyph pixel as a scale x scale block, clipped to the visible area.
+/// Clipping to width also guarantees padding pixels are never written.
+priv fn screen_draw_block(info: BootInfo, scale: u64, x: u64, y: u64, color: u32) needs { Video } {
+    if x >= info.width || y >= info.height {
+        return
+    }
+    let visible_w: u64 = screen_min_u64(scale, info.width - x)
+    let visible_h: u64 = screen_min_u64(scale, info.height - y)
+    let row: u64 = 0u64
+    while row < visible_h {
+        let addr: u64 = screen_pixel_address(info, x, y + row)
+        let col: u64 = 0u64
+        while col < visible_w {
+            Video.store_u32(addr + col * SCREEN_BYTES_PER_PIXEL, color)
+            col += 1u64
+        }
+        row += 1u64
+    }
+}
+
+priv fn screen_draw_text(info: BootInfo, scale: u64, left: u64, top: u64, text: [u8], color: u32) needs { Video } {
+    let pen_x: u64 = left
+    for ch in text {
+        if pen_x >= info.width {
+            break
+        }
+        let glyph: u64 = screen_glyph_index(ch)
+        for row in 0..SCREEN_FONT_ROWS {
+            let bits: u8 = screen_glyph_row(glyph, row)
+            if bits != 0u8 {
+                for col in 0..SCREEN_FONT_COLS {
+                    let mask: u8 = 0x10u8 >> col.to_u8()
+                    if (bits & mask) != 0u8 {
+                        screen_draw_block(info, scale, pen_x + col * scale, top + row * scale, color)
+                    }
+                }
+            }
+        }
+        pen_x += SCREEN_CHAR_ADVANCE * scale
+    }
+}
+
+priv fn screen_draw_line(info: BootInfo, scale: u64, line: u64, text: [u8], color: u32) needs { Video } {
+    let top: u64 = SCREEN_MARGIN_Y + line * SCREEN_LINE_ADVANCE * scale
+    screen_draw_text(info, scale, SCREEN_MARGIN_X, top, text, color)
+}
+
+/// Validate and paint the Aorta boot status screen.
+///
+/// `pages` is the conventional-memory page count and `count` the memory-map
+/// descriptor count. Returns false for an invalid framebuffer, a layout that
+/// does not fit, or a failed readback check of the title's known lit pixel.
+priv fn render_screen(info: BootInfo, pages: u64, count: u64) -> bool needs { Video } {
+    if !valid_framebuffer(info) {
+        return false
+    }
+
+    let resolution: [u8; 64] = [0u8; 64]
+    let res_len: u64 = screen_format_resolution(mut resolution, info.width, info.height)
+    let descriptors: [u8; 64] = [0u8; 64]
+    let map_len: u64 = screen_format_memory_map(mut descriptors, count)
+    let memory: [u8; 64] = [0u8; 64]
+    let mem_len: u64 = screen_format_memory(mut memory, pages)
+
+    let max_chars: u64 = screen_max_u64(
+        SCREEN_SUBTITLE_TEXT.len(),
+        screen_max_u64(res_len, screen_max_u64(map_len, mem_len)),
+    )
+    let scale: u64 = screen_choose_scale(info, max_chars)
+    if scale == 0u64 {
+        return false
+    }
+
+    let background: u32 = screen_pack_color(info.pixel_format, SCREEN_BG_R, SCREEN_BG_G, SCREEN_BG_B)
+    let title_color: u32 = screen_pack_color(info.pixel_format, SCREEN_TITLE_R, SCREEN_TITLE_G, SCREEN_TITLE_B)
+    let text_color: u32 = screen_pack_color(info.pixel_format, SCREEN_TEXT_R, SCREEN_TEXT_G, SCREEN_TEXT_B)
+
+    // Fill only the visible width of every row; row padding stays untouched.
+    for y in 0..info.height {
+        Video.fill_u32(screen_pixel_address(info, 0u64, y), info.width, background)
+    }
+
+    screen_draw_line(info, scale, SCREEN_LINE_TITLE, SCREEN_TITLE_TEXT, title_color)
+    // Read back the title 'A' probe (row 0 is 0x0E, column 1 is lit) before
+    // drawing the status lines, so a failed framebuffer stops here.
+    let probe: u32 = Video.load_u32(screen_pixel_address(info, SCREEN_MARGIN_X + scale, SCREEN_MARGIN_Y))
+    if probe != title_color {
+        return false
+    }
+
+    screen_draw_line(info, scale, SCREEN_LINE_SUBTITLE, SCREEN_SUBTITLE_TEXT, text_color)
+    screen_draw_line(info, scale, SCREEN_LINE_KERNEL_ENTRY, SCREEN_KERNEL_ENTRY_TEXT, text_color)
+    screen_draw_line(info, scale, SCREEN_LINE_BOOT_PROTOCOL, SCREEN_BOOT_PROTOCOL_TEXT, text_color)
+    screen_draw_line(info, scale, SCREEN_LINE_SERIAL_OUTPUT, SCREEN_SERIAL_OUTPUT_TEXT, text_color)
+    screen_draw_line(info, scale, SCREEN_LINE_FRAMEBUFFER, SCREEN_FRAMEBUFFER_TEXT, text_color)
+    screen_draw_line(info, scale, SCREEN_LINE_MEMORY_MAP, SCREEN_MEMORY_MAP_TEXT, text_color)
+    screen_draw_line(info, scale, SCREEN_LINE_RESOLUTION, resolution[0..res_len], text_color)
+    screen_draw_line(info, scale, SCREEN_LINE_DESCRIPTORS, descriptors[0..map_len], text_color)
+    screen_draw_line(info, scale, SCREEN_LINE_CONVENTIONAL, memory[0..mem_len], text_color)
+    screen_draw_line(info, scale, SCREEN_LINE_BOOT_COMPLETE, SCREEN_BOOT_COMPLETE_TEXT, text_color)
+    true
+}

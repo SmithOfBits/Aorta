@@ -1,0 +1,272 @@
+namespace aorta;
+
+/// Page size required for every Aorta kernel segment and its load address.
+priv const ELF_PAGE_BYTES: u64 = 4096u64
+priv const ELF_PAGE_MASK: u64 = 4095u64
+
+/// ELF64 file and program header sizes (gABI sections 2 and 7).
+priv const ELF_HEADER_BYTES: u64 = 64u64
+priv const ELF_PHDR_BYTES: u64 = 56u64
+priv const ELF_PHDR_COUNT: u64 = 3u64
+priv const ELF_PHDR_TABLE_BYTES: u64 = 168u64
+/// Aorta's linker places the first PT_LOAD (.text) on the second file page.
+priv const ELF_FIRST_FILE_OFFSET: u64 = 4096u64
+
+/// ELF header field offsets.
+priv const EHDR_TYPE: u64 = 16u64
+priv const EHDR_MACHINE: u64 = 18u64
+priv const EHDR_VERSION: u64 = 20u64
+priv const EHDR_ENTRY: u64 = 24u64
+priv const EHDR_PHOFF: u64 = 32u64
+priv const EHDR_EHSIZE: u64 = 52u64
+priv const EHDR_PHENTSIZE: u64 = 54u64
+priv const EHDR_PHNUM: u64 = 56u64
+
+/// Program header field offsets.
+priv const PHDR_TYPE: u64 = 0u64
+priv const PHDR_FLAGS: u64 = 4u64
+priv const PHDR_OFFSET: u64 = 8u64
+priv const PHDR_VADDR: u64 = 16u64
+priv const PHDR_PADDR: u64 = 24u64
+priv const PHDR_FILESZ: u64 = 32u64
+priv const PHDR_MEMSZ: u64 = 40u64
+priv const PHDR_ALIGN: u64 = 48u64
+
+/// ELF identification values.
+priv const ELFCLASS64: u8 = 2u8
+priv const ELFDATA2LSB: u8 = 1u8
+priv const EV_CURRENT_IDENT: u8 = 1u8
+priv const EV_CURRENT: u32 = 1u32
+priv const ET_EXEC: u16 = 2u16
+priv const EM_X86_64: u16 = 62u16
+priv const PT_LOAD: u32 = 1u32
+priv const PF_X: u32 = 1u32
+priv const PF_W: u32 = 2u32
+priv const PF_R: u32 = 4u32
+priv const PHDR_FLAGS_RX: u32 = PF_R | PF_X
+priv const PHDR_FLAGS_R: u32 = PF_R
+priv const PHDR_FLAGS_RW: u32 = PF_R | PF_W
+
+priv const EHDR_SIZE_VALUE: u16 = 64u16
+priv const PHDR_SIZE_VALUE: u16 = 56u16
+priv const PHDR_COUNT_VALUE: u16 = 3u16
+
+/// Validation results. Error 0 is a valid image; nonzero codes are reported by the caller.
+priv const ELF_OK: u64 = 0u64
+priv const ELF_ERROR_TRUNCATED_HEADER: u64 = 1u64
+priv const ELF_ERROR_MAGIC: u64 = 2u64
+priv const ELF_ERROR_ARCHITECTURE: u64 = 3u64
+priv const ELF_ERROR_CLASS_DATA_VERSION_TYPE: u64 = 4u64
+priv const ELF_ERROR_HEADER_PHDR_TABLE: u64 = 5u64
+priv const ELF_ERROR_SEGMENT_SIZE_OFFSET_BOUNDS: u64 = 6u64
+priv const ELF_ERROR_ADDRESS_ALIGN_OVERLAP_FLAGS: u64 = 7u64
+priv const ELF_ERROR_ENTRY: u64 = 8u64
+
+/// Result of validating an Aorta kernel ELF64 image before allocation or copying.
+@derive(Copy)
+@repr(C)
+priv struct ElfPlan {
+    error: u64
+    entry: u64
+    span: u64
+}
+
+priv fn elf_plan(error: u64) -> ElfPlan {
+    ElfPlan { error, entry: 0u64, span: 0u64 }
+}
+
+priv fn read_u8_at(base: u64, offset: u64) -> u8 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u8>(base).byte_add(offset).read()
+}
+
+priv fn read_u16_le(base: u64, offset: u64) -> u16 needs { std.Unsafe } {
+    let lo: u16 = read_u8_at(base, offset).to_u16()
+    let hi: u16 = read_u8_at(base, offset + 1u64).to_u16()
+    lo | (hi << 8u16)
+}
+
+priv fn read_u32_le(base: u64, offset: u64) -> u32 needs { std.Unsafe } {
+    let lo: u32 = read_u16_le(base, offset).to_u32()
+    let hi: u32 = read_u16_le(base, offset + 2u64).to_u32()
+    lo | (hi << 16u32)
+}
+
+priv fn read_u64_le(base: u64, offset: u64) -> u64 needs { std.Unsafe } {
+    let lo: u64 = read_u32_le(base, offset).to_u64()
+    let hi: u64 = read_u32_le(base, offset + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+/// Validate the complete Aorta kernel ELF64 image without allocating or modifying memory.
+///
+/// The Aorta link contract requires a little-endian x86_64 ET_EXEC ELF64 with exactly three
+/// ascending, contiguous, page-rounded PT_LOAD segments starting at KERNEL_BASE: RX text at
+/// KERNEL_BASE, R rodata, then RW data/bss, ending at or below KERNEL_LIMIT. Every segment has
+/// page-aligned p_vaddr == p_paddr and p_offset, p_align == 4096, nonempty p_memsz, and
+/// p_filesz <= p_memsz within the file. Text starts at file offset 4096; the header and PHDR
+/// table sit before it and segment file ranges are ordered and disjoint. e_entry must lie in
+/// the file-backed text range.
+priv fn validate_elf(file: u64, size: u64) -> ElfPlan needs { std.Unsafe } {
+    if file == 0u64 || size < ELF_HEADER_BYTES {
+        return elf_plan(ELF_ERROR_TRUNCATED_HEADER)
+    }
+
+    if read_u8_at(file, 0u64) != 0x7Fu8
+        || read_u8_at(file, 1u64) != 0x45u8
+        || read_u8_at(file, 2u64) != 0x4Cu8
+        || read_u8_at(file, 3u64) != 0x46u8 {
+        return elf_plan(ELF_ERROR_MAGIC)
+    }
+
+    if read_u16_le(file, EHDR_MACHINE) != EM_X86_64 {
+        return elf_plan(ELF_ERROR_ARCHITECTURE)
+    }
+
+    if read_u8_at(file, 4u64) != ELFCLASS64
+        || read_u8_at(file, 5u64) != ELFDATA2LSB
+        || read_u8_at(file, 6u64) != EV_CURRENT_IDENT
+        || read_u16_le(file, EHDR_TYPE) != ET_EXEC
+        || read_u32_le(file, EHDR_VERSION) != EV_CURRENT {
+        return elf_plan(ELF_ERROR_CLASS_DATA_VERSION_TYPE)
+    }
+
+    let phoff: u64 = read_u64_le(file, EHDR_PHOFF)
+    if read_u16_le(file, EHDR_EHSIZE) != EHDR_SIZE_VALUE
+        || read_u16_le(file, EHDR_PHENTSIZE) != PHDR_SIZE_VALUE
+        || read_u16_le(file, EHDR_PHNUM) != PHDR_COUNT_VALUE
+        || phoff < ELF_HEADER_BYTES
+        || (phoff & 7u64) != 0u64
+        || phoff > ELF_FIRST_FILE_OFFSET
+        || ELF_FIRST_FILE_OFFSET - phoff < ELF_PHDR_TABLE_BYTES {
+        return elf_plan(ELF_ERROR_HEADER_PHDR_TABLE)
+    }
+    if phoff > size {
+        return elf_plan(ELF_ERROR_HEADER_PHDR_TABLE)
+    }
+    if size - phoff < ELF_PHDR_TABLE_BYTES {
+        return elf_plan(ELF_ERROR_HEADER_PHDR_TABLE)
+    }
+
+    let max_pages: u64 = (KERNEL_LIMIT - KERNEL_BASE) / ELF_PAGE_BYTES
+    let used_pages: u64 = 0u64
+    let text_filesz: u64 = 0u64
+    let prev_offset: u64 = 0u64
+    let prev_file_end: u64 = 0u64
+    let index: u64 = 0u64
+    while index < ELF_PHDR_COUNT {
+        let ph: u64 = phoff + index * ELF_PHDR_BYTES
+        if read_u32_le(file, ph + PHDR_TYPE) != PT_LOAD {
+            return elf_plan(ELF_ERROR_HEADER_PHDR_TABLE)
+        }
+
+        let flags: u32 = read_u32_le(file, ph + PHDR_FLAGS)
+        let offset: u64 = read_u64_le(file, ph + PHDR_OFFSET)
+        let vaddr: u64 = read_u64_le(file, ph + PHDR_VADDR)
+        let paddr: u64 = read_u64_le(file, ph + PHDR_PADDR)
+        let filesz: u64 = read_u64_le(file, ph + PHDR_FILESZ)
+        let memsz: u64 = read_u64_le(file, ph + PHDR_MEMSZ)
+        let align: u64 = read_u64_le(file, ph + PHDR_ALIGN)
+
+        if memsz == 0u64 || filesz > memsz {
+            return elf_plan(ELF_ERROR_SEGMENT_SIZE_OFFSET_BOUNDS)
+        }
+        if offset > size {
+            return elf_plan(ELF_ERROR_SEGMENT_SIZE_OFFSET_BOUNDS)
+        }
+        if filesz > size - offset {
+            return elf_plan(ELF_ERROR_SEGMENT_SIZE_OFFSET_BOUNDS)
+        }
+        if (offset & ELF_PAGE_MASK) != 0u64 {
+            return elf_plan(ELF_ERROR_SEGMENT_SIZE_OFFSET_BOUNDS)
+        }
+        if index == 0u64 {
+            if offset != ELF_FIRST_FILE_OFFSET {
+                return elf_plan(ELF_ERROR_SEGMENT_SIZE_OFFSET_BOUNDS)
+            }
+        } else if offset <= prev_offset || offset < prev_file_end {
+            return elf_plan(ELF_ERROR_SEGMENT_SIZE_OFFSET_BOUNDS)
+        }
+        prev_offset = offset
+        prev_file_end = offset + filesz
+
+        let want_flags: u32 = if index == 0u64 {
+            PHDR_FLAGS_RX
+        } else if index == 1u64 {
+            PHDR_FLAGS_R
+        } else {
+            PHDR_FLAGS_RW
+        }
+
+        let pages: u64 = memsz / ELF_PAGE_BYTES
+        let page_extra: u64 = if (memsz & ELF_PAGE_MASK) != 0u64 { 1u64 } else { 0u64 }
+        let total_pages: u64 = pages + page_extra
+        let expected_vaddr: u64 = KERNEL_BASE + used_pages * ELF_PAGE_BYTES
+
+        if align != ELF_PAGE_BYTES
+            || vaddr != paddr
+            || (vaddr & ELF_PAGE_MASK) != 0u64
+            || vaddr != expected_vaddr
+            || flags != want_flags
+            || total_pages > max_pages - used_pages {
+            return elf_plan(ELF_ERROR_ADDRESS_ALIGN_OVERLAP_FLAGS)
+        }
+
+        if index == 0u64 {
+            text_filesz = filesz
+        }
+        used_pages += total_pages
+        index += 1u64
+    }
+
+    let entry: u64 = read_u64_le(file, EHDR_ENTRY)
+    if entry < KERNEL_BASE {
+        return elf_plan(ELF_ERROR_ENTRY)
+    }
+    if entry - KERNEL_BASE >= text_filesz {
+        return elf_plan(ELF_ERROR_ENTRY)
+    }
+
+    ElfPlan {
+        error: ELF_OK,
+        entry,
+        span: used_pages * ELF_PAGE_BYTES,
+    }
+}
+
+/// Zero the whole page-rounded span at dest, then copy each validated PT_LOAD's file-backed bytes
+/// to its virtual offset. Callers allocate dest at KERNEL_BASE for the real kernel image; the
+/// shared helper accepts a destination base so host tests can exercise the exact copy logic.
+priv fn copy_elf_to(file: u64, plan: ElfPlan, dest: u64) needs { std.Unsafe } {
+    if file == 0u64 || dest == 0u64 || plan.error != ELF_OK || plan.span == 0u64 {
+        return
+    }
+
+    let dst: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw<u8>(dest)
+    let cleared: u64 = 0u64
+    while cleared < plan.span {
+        dst.write_at(cleared, 0u8)
+        cleared += 1u64
+    }
+
+    let phoff: u64 = read_u64_le(file, EHDR_PHOFF)
+    let index: u64 = 0u64
+    while index < ELF_PHDR_COUNT {
+        let ph: u64 = phoff + index * ELF_PHDR_BYTES
+        let offset: u64 = read_u64_le(file, ph + PHDR_OFFSET)
+        let vaddr: u64 = read_u64_le(file, ph + PHDR_VADDR)
+        let filesz: u64 = read_u64_le(file, ph + PHDR_FILESZ)
+        let src: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw<u8>(file).byte_add(offset)
+        let out: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw<u8>(dest).byte_add(vaddr - KERNEL_BASE)
+        let copied: u64 = 0u64
+        while copied < filesz {
+            out.write_at(copied, src.read_at(copied))
+            copied += 1u64
+        }
+        index += 1u64
+    }
+}
+
+/// Copy a fully validated kernel image to KERNEL_BASE, zeroing BSS and page padding first.
+priv fn copy_elf(file: u64, plan: ElfPlan) needs { std.Unsafe } {
+    copy_elf_to(file, plan, KERNEL_BASE)
+}

@@ -1,0 +1,82 @@
+/// COM1 serial output and CPU halt for Aorta guests.
+///
+/// The root (EFI or kernel) provides `PortIo`; every helper here declares it in
+/// `needs` instead of exporting a package root.
+namespace aorta;
+
+priv const COM1_PORT: u16 = 0x3F8u16;
+priv const UART_IER_OFFSET: u16 = 1u16;
+priv const UART_FCR_OFFSET: u16 = 2u16;
+priv const UART_LCR_OFFSET: u16 = 3u16;
+priv const UART_MCR_OFFSET: u16 = 4u16;
+priv const UART_LSR_OFFSET: u16 = 5u16;
+priv const UART_LSR_THRE: u8 = 0x20u8;
+priv const UART_LSR_TEMT: u8 = 0x40u8;
+priv const SERIAL_TX_SPIN_LIMIT: u64 = 100_000u64;
+
+priv extern service PortIo {
+    fn in8(port: u16) -> u8 = "aorta_in8";
+    fn out8(port: u16, value: u8) = "aorta_out8";
+    fn halt_cpu() = "aorta_halt";
+}
+
+priv fn serial_put(byte: u8) needs { PortIo } {
+    let spins: u64 = 0u64
+    let ready: bool = false
+    while spins < SERIAL_TX_SPIN_LIMIT && !ready {
+        ready = (PortIo.in8(COM1_PORT + UART_LSR_OFFSET) & UART_LSR_THRE) != 0u8
+        spins += 1u64
+    }
+    PortIo.out8(COM1_PORT, byte)
+}
+
+priv fn serial_wait_empty() needs { PortIo } {
+    let spins: u64 = 0u64
+    let empty: bool = false
+    while spins < SERIAL_TX_SPIN_LIMIT && !empty {
+        empty = (PortIo.in8(COM1_PORT + UART_LSR_OFFSET) & UART_LSR_TEMT) != 0u8
+        spins += 1u64
+    }
+}
+
+/// Initialize COM1 as 115200 baud, 8 data bits, no parity, one stop bit, FIFOs on.
+priv fn serial_init() needs { PortIo } {
+    PortIo.out8(COM1_PORT + UART_IER_OFFSET, 0x00u8)
+    PortIo.out8(COM1_PORT + UART_LCR_OFFSET, 0x80u8)
+    PortIo.out8(COM1_PORT, 0x01u8)
+    PortIo.out8(COM1_PORT + UART_IER_OFFSET, 0x00u8)
+    PortIo.out8(COM1_PORT + UART_LCR_OFFSET, 0x03u8)
+    PortIo.out8(COM1_PORT + UART_FCR_OFFSET, 0xC7u8)
+    PortIo.out8(COM1_PORT + UART_MCR_OFFSET, 0x03u8)
+}
+
+/// Write a borrowed buffer to COM1 with bounded tx-ready polling, then wait for empty.
+priv fn serial(text: [u8]) needs { PortIo } {
+    for byte in text {
+        serial_put(byte)
+    }
+    serial_wait_empty()
+}
+
+/// Write an unsigned decimal integer without allocating.
+priv fn serial_number(n: u64) needs { PortIo } {
+    if n == 0u64 {
+        serial(b"0")
+        return
+    }
+    let buf: [u8; 20] = [0u8; 20]
+    let i: u64 = 20u64
+    let value: u64 = n
+    while value > 0u64 {
+        i -= 1u64
+        let digit: u8 = (value % 10u64).to_u8()
+        buf[i] = 48u8 + digit
+        value /= 10u64
+    }
+    serial(buf[i..20u64])
+}
+
+/// Disable interrupts, clear the direction flag, and halt forever.
+priv fn halt() needs { PortIo } {
+    PortIo.halt_cpu()
+}

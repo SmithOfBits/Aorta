@@ -1,0 +1,707 @@
+namespace aorta;
+
+/// M1 console banner: "Aorta Bootloader\r\nBlood execution verified\r\n".
+priv const CONSOLE_BANNER: [u16; 45] = [
+    'A', 'o', 'r', 't', 'a', ' ', 'B', 'o', 'o', 't', 'l', 'o', 'a', 'd', 'e', 'r', '\r', '\n',
+    'B', 'l', 'o', 'o', 'd', ' ', 'e', 'x', 'e', 'c', 'u', 't', 'i', 'o', 'n', ' ', 'v', 'e', 'r', 'i', 'f', 'i', 'e', 'd', '\r', '\n',
+    0u16,
+]
+
+/// EFI_SYSTEM_TABLE_SIGNATURE ("IBI SYST" little-endian).
+priv const SYSTEM_TABLE_SIGNATURE: u64 = 0x5453595320494249u64
+
+/// EFI_BOOT_SERVICES_SIGNATURE ("BOOTSERV" little-endian).
+priv const BOOT_SERVICES_SIGNATURE: u64 = 0x56524553544f4f42u64
+
+/// x64 EFI_SYSTEM_TABLE and EFI_BOOT_SERVICES offsets.
+priv const ST_CON_OUT: u64 = 64u64
+priv const ST_BOOT_SERVICES: u64 = 96u64
+priv const BS_ALLOCATE_PAGES: u64 = 0x28u64
+priv const BS_FREE_PAGES: u64 = 0x30u64
+priv const BS_GET_MEMORY_MAP: u64 = 0x38u64
+priv const BS_EXIT_BOOT_SERVICES: u64 = 0xE8u64
+priv const BS_SET_WATCHDOG_TIMER: u64 = 0x100u64
+priv const BS_OPEN_PROTOCOL: u64 = 0x118u64
+priv const BS_LOCATE_PROTOCOL: u64 = 0x140u64
+
+/// x64 console, GOP, loaded-image, and file protocol object offsets.
+priv const CON_OUT_OUTPUT_STRING: u64 = 0x8u64
+priv const GOP_MODE: u64 = 0x18u64
+priv const GOP_MODE_INFO: u64 = 0x8u64
+priv const GOP_MODE_SIZE_OF_INFO: u64 = 0x10u64
+priv const GOP_MODE_FB_BASE: u64 = 0x18u64
+priv const GOP_MODE_FB_SIZE: u64 = 0x20u64
+priv const MODE_INFO_WIDTH: u64 = 0x4u64
+priv const MODE_INFO_HEIGHT: u64 = 0x8u64
+priv const MODE_INFO_PIXEL_FORMAT: u64 = 0xCu64
+priv const MODE_INFO_STRIDE: u64 = 0x20u64
+priv const MODE_INFO_MIN_SIZE: u64 = 36u64
+priv const LOADED_IMAGE_DEVICE_HANDLE: u64 = 0x18u64
+priv const SFS_OPEN_VOLUME: u64 = 0x8u64
+priv const FILE_OPEN: u64 = 0x8u64
+priv const FILE_CLOSE: u64 = 0x10u64
+priv const FILE_READ: u64 = 0x20u64
+priv const FILE_GET_POSITION: u64 = 0x30u64
+priv const FILE_SET_POSITION: u64 = 0x38u64
+
+/// UEFI enum values and revisions.
+priv const LOADED_IMAGE_REVISION: u32 = 0x1000u32
+priv const SFS_REVISION: u64 = 0x00010000u64
+priv const FILE_REVISION: u64 = 0x00010000u64
+priv const EFI_OPEN_PROTOCOL_GET_PROTOCOL: u32 = 2u32
+priv const EFI_FILE_MODE_READ: u64 = 1u64
+priv const ALLOCATE_ANY_PAGES: u32 = 0u32
+priv const ALLOCATE_ADDRESS: u32 = 2u32
+priv const EFI_LOADER_CODE: u32 = 1u32
+priv const EFI_LOADER_DATA: u32 = 2u32
+
+/// EFI status values and boot policy bounds.
+priv const EFI_SUCCESS: u64 = 0u64
+priv const EFI_INVALID_PARAMETER: u64 = 0x8000000000000002u64
+priv const EFI_BUFFER_TOO_SMALL: u64 = 0x8000000000000005u64
+priv const EFI_NOT_FOUND: u64 = 0x800000000000000Eu64
+priv const EFI_LOAD_ERROR: u64 = 0x8000000000000001u64
+
+priv const PAGE_SIZE: u64 = 4096u64
+priv const PAGE_MASK: u64 = 4095u64
+priv const MAX_KERNEL_FILE_BYTES: u64 = 16_777_216u64
+priv const MAX_MAP_BYTES: u64 = 16_777_216u64
+priv const MAP_SLACK_BYTES: u64 = 4096u64
+priv const MAP_GROW_LIMIT: u64 = 16u64
+priv const EBS_MAX_ATTEMPTS: u64 = 8u64
+priv const MIN_DESC_SIZE: u64 = 40u64
+priv const MAX_DESC_SIZE: u64 = 4096u64
+priv const EXPECTED_DESC_VERSION: u64 = 1u64
+priv const EOF_POSITION: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+/// 16-byte EFI_GUID images with 4-byte alignment, stored as native little-endian u32 words.
+/// GOP: 9042a9de-23dc-4a38-96fb-7aded080516a.
+priv const GOP_GUID: [u32; 4] = [
+    0x9042A9DEu32, 0x4A3823DCu32, 0xDE7AFB96u32, 0x6A5180D0u32,
+]
+
+/// LoadedImage: 5b1b31a1-9562-11d2-8e3f-00a0c969723b.
+priv const LOADED_IMAGE_GUID: [u32; 4] = [
+    0x5B1B31A1u32, 0x11D29562u32, 0xA0003F8Eu32, 0x3B7269C9u32,
+]
+
+/// SimpleFileSystem: 964e5b22-6459-11d2-8e39-00a0c969723b.
+priv const SIMPLE_FS_GUID: [u32; 4] = [
+    0x964E5B22u32, 0x11D26459u32, 0xA000398Eu32, 0x3B7269C9u32,
+]
+
+/// UTF-16LE, NUL-terminated kernel path: "\aorta.elf".
+priv const KERNEL_PATH: [u16; 11] = [
+    '\\', 'a', 'o', 'r', 't', 'a', '.', 'e', 'l', 'f', 0u16,
+]
+
+/// All EFI calls go through these raw x64 function-pointer dispatches.
+priv extern service Efi {
+    @indirect priv fn output_string(fp: u64, this: u64, @ptr text: [u16]) -> u64;
+    @indirect priv fn set_watchdog_timer(fp: u64, timeout: u64, watchdog_code: u64, data_size: u64, watchdog_data: u64) -> u64;
+    @indirect priv fn locate_protocol(fp: u64, @ptr protocol: [u32], registration: u64, @ptr mut interface: [u64]) -> u64;
+    @indirect priv fn open_protocol(fp: u64, handle: u64, @ptr protocol: [u32], @ptr mut interface: [u64], agent_handle: u64, controller_handle: u64, attributes: u32) -> u64;
+    @indirect priv fn allocate_pages(fp: u64, allocate_type: u32, memory_type: u32, pages: u64, @ptr mut memory: [u64]) -> u64;
+    @indirect priv fn free_pages(fp: u64, memory: u64, pages: u64) -> u64;
+    @indirect priv fn get_memory_map(fp: u64, @ptr mut map_size: [u64], map: u64, @ptr mut map_key: [u64], @ptr mut desc_size: [u64], @ptr mut desc_version: [u32]) -> u64;
+    @indirect priv fn exit_boot_services(fp: u64, image: u64, map_key: u64) -> u64;
+    @indirect priv fn open_volume(fp: u64, this: u64, @ptr mut root: [u64]) -> u64;
+    @indirect priv fn open_file(fp: u64, this: u64, @ptr mut new_handle: [u64], @ptr file_name: [u16], open_mode: u64, attributes: u64) -> u64;
+    @indirect priv fn close_file(fp: u64, this: u64) -> u64;
+    @indirect priv fn read_file(fp: u64, this: u64, @ptr mut buffer_size: [u64], buffer: u64) -> u64;
+    @indirect priv fn get_position(fp: u64, this: u64, @ptr mut position: [u64]) -> u64;
+    @indirect priv fn set_position(fp: u64, this: u64, position: u64) -> u64;
+}
+
+/// Assembly transition helpers in arch/x86_64/handoff.asm.
+priv extern service Handoff {
+    fn disable() = "aorta_disable";
+    fn enter(entry: u64, info: u64, stack_top: u64) = "aorta_enter";
+}
+
+/// Stage failure carried to the single top-level serial reporter.
+priv struct BootFailure {
+    reason: str,
+    status: u64,
+}
+
+@derive(Copy)
+priv struct OpenedKernel {
+    root: u64,
+    file: u64,
+    size: u64,
+}
+
+@derive(Copy)
+priv struct KernelFile {
+    base: u64,
+    pages: u64,
+    size: u64,
+}
+
+@derive(Copy)
+priv struct LoadedKernel {
+    size: u64,
+    entry: u64,
+}
+
+@derive(Copy)
+priv struct ResidentRegions {
+    stack_base: u64,
+    stack_top: u64,
+    info_base: u64,
+}
+
+@derive(Copy)
+priv struct FinalMap {
+    size: u64,
+    desc_size: u64,
+    desc_version: u64,
+}
+
+@derive(Copy)
+priv struct MapState {
+    base: u64,
+    pages: u64,
+    required: u64,
+    grow_attempts: u64,
+    size: u64,
+    key: u64,
+    desc_size: u64,
+    desc_version: u64,
+}
+
+priv fn read_u64(addr: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(addr).read()
+}
+
+priv fn read_u32(addr: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(addr).read()
+}
+
+priv fn table_fn(table: u64, offset: u64) -> u64 needs { std.Unsafe } {
+    read_u64(table + offset)
+}
+
+priv fn fatal(reason: str, status: u64) -> u64 needs { PortIo } {
+    serial("AORTA:ERROR:")
+    serial(reason)
+    serial("\r\n")
+    if status != EFI_SUCCESS {
+        serial("BOOT:STATUS:")
+        serial_number(status)
+        serial("\r\n")
+    }
+    halt()
+    EFI_LOAD_ERROR
+}
+
+priv fn elf_failure(code: u64) -> BootFailure {
+    if code == ELF_ERROR_TRUNCATED_HEADER {
+        return BootFailure { reason: "TRUNCATED", status: 0u64 }
+    }
+    if code == ELF_ERROR_MAGIC {
+        return BootFailure { reason: "MAGIC", status: 0u64 }
+    }
+    if code == ELF_ERROR_ARCHITECTURE {
+        return BootFailure { reason: "ARCH", status: 0u64 }
+    }
+    if code == ELF_ERROR_CLASS_DATA_VERSION_TYPE {
+        return BootFailure { reason: "FORMAT", status: 0u64 }
+    }
+    if code == ELF_ERROR_HEADER_PHDR_TABLE {
+        return BootFailure { reason: "HEADERS", status: 0u64 }
+    }
+    if code == ELF_ERROR_SEGMENT_SIZE_OFFSET_BOUNDS {
+        return BootFailure { reason: "SEGMENT_SIZE", status: 0u64 }
+    }
+    if code == ELF_ERROR_ADDRESS_ALIGN_OVERLAP_FLAGS {
+        return BootFailure { reason: "SEGMENT_RANGE", status: 0u64 }
+    }
+    if code == ELF_ERROR_ENTRY {
+        return BootFailure { reason: "ENTRY", status: 0u64 }
+    }
+    BootFailure { reason: "ELF", status: code }
+}
+
+priv fn log_version_arch() needs { PortIo } {
+    serial("BOOT:VERSION:0.1.0\r\n")
+    serial("BOOT:ARCH:x86_64\r\n")
+}
+
+priv fn log_video(width: u64, height: u64, pixel_format: u64) needs { PortIo } {
+    serial("BOOT:VIDEO:")
+    serial_number(width)
+    serial("x")
+    serial_number(height)
+    serial(":format=")
+    serial_number(pixel_format)
+    serial("\r\n")
+}
+
+priv fn log_memory_map(size: u64, desc_size: u64, desc_version: u64) needs { PortIo } {
+    serial("BOOT:MEMORY_MAP:bytes=")
+    serial_number(size)
+    serial(":desc=")
+    serial_number(desc_size)
+    serial(":version=")
+    serial_number(desc_version)
+    serial(":entries=")
+    serial_number(size / desc_size)
+    serial("\r\n")
+}
+
+priv fn log_ebs_retry(attempt: u64) needs { PortIo } {
+    serial("BOOT:EBS_RETRY:")
+    serial_number(attempt)
+    serial("\r\n")
+}
+
+/// Validate the EFI handoff and write the fixed M1 banner through ConOut.
+priv fn verify_console(image: u64, table: u64) needs { std.Unsafe, Efi } fails { BootFailure } {
+    if image == 0u64 || table == 0u64 {
+        fail BootFailure { reason: "CONSOLE", status: 0u64 }
+    }
+    if read_u64(table) != SYSTEM_TABLE_SIGNATURE {
+        fail BootFailure { reason: "CONSOLE", status: 0u64 }
+    }
+    let con_out = read_u64(table + ST_CON_OUT)
+    if con_out == 0u64 {
+        fail BootFailure { reason: "CONSOLE", status: 0u64 }
+    }
+    let output_string = read_u64(con_out + CON_OUT_OUTPUT_STRING)
+    if output_string == 0u64 {
+        fail BootFailure { reason: "CONSOLE", status: 0u64 }
+    }
+    let status = Efi.output_string(output_string, con_out, CONSOLE_BANNER)
+    if status != EFI_SUCCESS {
+        fail BootFailure { reason: "CONSOLE", status }
+    }
+}
+
+/// Locate GOP and capture the active direct framebuffer into BootInfo.
+priv fn setup_video(bs: u64) -> BootInfo needs { std.Unsafe, Efi, PortIo } fails { BootFailure } {
+    let gop_slot: [u64; 1] = [0u64; 1]
+    let status = Efi.locate_protocol(
+        table_fn(bs, BS_LOCATE_PROTOCOL), GOP_GUID, 0u64, mut gop_slot[0..1],
+    )
+    if status != EFI_SUCCESS {
+        fail BootFailure { reason: "GOP", status }
+    }
+    let gop = gop_slot[0]
+    if gop == 0u64 {
+        fail BootFailure { reason: "GOP", status: 0u64 }
+    }
+    let mode = read_u64(gop + GOP_MODE)
+    if mode == 0u64 {
+        fail BootFailure { reason: "FRAMEBUFFER", status: 0u64 }
+    }
+    let mode_info = read_u64(mode + GOP_MODE_INFO)
+    let size_of_info = read_u64(mode + GOP_MODE_SIZE_OF_INFO)
+    if mode_info == 0u64 || size_of_info < MODE_INFO_MIN_SIZE {
+        fail BootFailure { reason: "FRAMEBUFFER", status: 0u64 }
+    }
+
+    let width = read_u32(mode_info + MODE_INFO_WIDTH).to_u64()
+    let height = read_u32(mode_info + MODE_INFO_HEIGHT).to_u64()
+    let pixel_format = read_u32(mode_info + MODE_INFO_PIXEL_FORMAT).to_u64()
+    let stride = read_u32(mode_info + MODE_INFO_STRIDE).to_u64()
+    let info: BootInfo = BootInfo {}
+    info.fb_base = read_u64(mode + GOP_MODE_FB_BASE)
+    info.fb_size = read_u64(mode + GOP_MODE_FB_SIZE)
+    info.width = width
+    info.height = height
+    info.stride = stride
+    info.pixel_format = pixel_format
+    if !valid_framebuffer(info) {
+        fail BootFailure { reason: "FRAMEBUFFER", status: 0u64 }
+    }
+    serial("AORTA:GOP_READY\r\n")
+    log_video(width, height, pixel_format)
+    info
+}
+
+/// Close an open kernel file and root volume, returning the first close failure.
+priv fn close_file_pair(file: u64, root: u64) -> u64 needs { std.Unsafe, Efi } {
+    let file_status = Efi.close_file(table_fn(file, FILE_CLOSE), file)
+    let root_status = Efi.close_file(table_fn(root, FILE_CLOSE), root)
+    if file_status != EFI_SUCCESS { return file_status }
+    root_status
+}
+
+/// Open LoadedImage -> DeviceHandle -> SimpleFileSystem -> OpenVolume.
+priv fn open_root(bs: u64, image: u64) -> u64 needs { std.Unsafe, Efi } fails { BootFailure } {
+    let li_slot: [u64; 1] = [0u64; 1]
+    let status = Efi.open_protocol(
+        table_fn(bs, BS_OPEN_PROTOCOL), image, LOADED_IMAGE_GUID,
+        mut li_slot[0..1], image, 0u64, EFI_OPEN_PROTOCOL_GET_PROTOCOL,
+    )
+    if status != EFI_SUCCESS {
+        fail BootFailure { reason: "LOADED_IMAGE", status }
+    }
+    let loaded_image = li_slot[0]
+    if loaded_image == 0u64 || read_u32(loaded_image) < LOADED_IMAGE_REVISION {
+        fail BootFailure { reason: "LOADED_IMAGE", status: 0u64 }
+    }
+    let device_handle = read_u64(loaded_image + LOADED_IMAGE_DEVICE_HANDLE)
+    if device_handle == 0u64 {
+        fail BootFailure { reason: "DEVICE", status: 0u64 }
+    }
+
+    let sfs_slot: [u64; 1] = [0u64; 1]
+    let status = Efi.open_protocol(
+        table_fn(bs, BS_OPEN_PROTOCOL), device_handle, SIMPLE_FS_GUID,
+        mut sfs_slot[0..1], image, 0u64, EFI_OPEN_PROTOCOL_GET_PROTOCOL,
+    )
+    if status != EFI_SUCCESS {
+        fail BootFailure { reason: "SIMPLE_FS", status }
+    }
+    let sfs = sfs_slot[0]
+    if sfs == 0u64 || read_u64(sfs) < SFS_REVISION {
+        fail BootFailure { reason: "SIMPLE_FS", status: 0u64 }
+    }
+
+    let root_slot: [u64; 1] = [0u64; 1]
+    let status = Efi.open_volume(table_fn(sfs, SFS_OPEN_VOLUME), sfs, mut root_slot[0..1])
+    if status != EFI_SUCCESS {
+        fail BootFailure { reason: "VOLUME", status }
+    }
+    let root = root_slot[0]
+    if root == 0u64 || read_u64(root) < FILE_REVISION {
+        fail BootFailure { reason: "VOLUME", status: 0u64 }
+    }
+    root
+}
+
+/// Open \aorta.elf from the root volume and measure its size.
+priv fn open_kernel(bs: u64, image: u64) -> OpenedKernel needs { std.Unsafe, Efi, PortIo } fails { BootFailure } {
+    let root = open_root(bs, image)?
+    let file_slot: [u64; 1] = [0u64; 1]
+    let status = Efi.open_file(
+        table_fn(root, FILE_OPEN), root, mut file_slot[0..1], KERNEL_PATH, EFI_FILE_MODE_READ, 0u64,
+    )
+    if status != EFI_SUCCESS {
+        let _ = Efi.close_file(table_fn(root, FILE_CLOSE), root)
+        if status == EFI_NOT_FOUND {
+            fail BootFailure { reason: "MISSING", status: 0u64 }
+        }
+        fail BootFailure { reason: "KERNEL_OPEN", status }
+    }
+    let file = file_slot[0]
+    if file == 0u64 || read_u64(file) < FILE_REVISION {
+        if file != 0u64 {
+            let _ = Efi.close_file(table_fn(file, FILE_CLOSE), file)
+        }
+        let _ = Efi.close_file(table_fn(root, FILE_CLOSE), root)
+        fail BootFailure { reason: "KERNEL_OPEN", status: 0u64 }
+    }
+    serial("AORTA:KERNEL_FILE_OPENED\r\n")
+
+    let status = Efi.set_position(table_fn(file, FILE_SET_POSITION), file, EOF_POSITION)
+    if status != EFI_SUCCESS {
+        let _ = close_file_pair(file, root)
+        fail BootFailure { reason: "FILE_SIZE", status }
+    }
+    let position_slot: [u64; 1] = [0u64; 1]
+    let status = Efi.get_position(table_fn(file, FILE_GET_POSITION), file, mut position_slot[0..1])
+    if status != EFI_SUCCESS {
+        let _ = close_file_pair(file, root)
+        fail BootFailure { reason: "FILE_SIZE", status }
+    }
+    let file_size = position_slot[0]
+    let status = Efi.set_position(table_fn(file, FILE_SET_POSITION), file, 0u64)
+    if status != EFI_SUCCESS {
+        let _ = close_file_pair(file, root)
+        fail BootFailure { reason: "FILE_SIZE", status }
+    }
+    if file_size == 0u64 {
+        let _ = close_file_pair(file, root)
+        fail BootFailure { reason: "EMPTY", status: 0u64 }
+    }
+    if file_size > MAX_KERNEL_FILE_BYTES {
+        let _ = close_file_pair(file, root)
+        fail BootFailure { reason: "TOO_LARGE", status: 0u64 }
+    }
+    OpenedKernel { root, file, size: file_size }
+}
+
+/// Allocate EfiLoaderData pages and read the kernel file exactly, then close file and root.
+priv fn read_kernel(bs: u64, opened: OpenedKernel) -> KernelFile needs { std.Unsafe, Efi } fails { BootFailure } {
+    let pages = (opened.size + PAGE_MASK) / PAGE_SIZE
+    let file_mem: [u64; 1] = [0u64; 1]
+    let status = Efi.allocate_pages(
+        table_fn(bs, BS_ALLOCATE_PAGES), ALLOCATE_ANY_PAGES, EFI_LOADER_DATA,
+        pages, mut file_mem[0..1],
+    )
+    if status != EFI_SUCCESS {
+        let _ = close_file_pair(opened.file, opened.root)
+        fail BootFailure { reason: "ALLOC_FILE", status }
+    }
+    let base = file_mem[0]
+    if base == 0u64 || !in_low_window(base, pages * PAGE_SIZE) {
+        let _ = close_file_pair(opened.file, opened.root)
+        fail BootFailure { reason: "ALLOC_FILE", status: 0u64 }
+    }
+    let total: u64 = 0u64
+    while total < opened.size {
+        let remaining = opened.size - total
+        let chunk: [u64; 1] = [remaining]
+        let status = Efi.read_file(
+            table_fn(opened.file, FILE_READ), opened.file, mut chunk[0..1], base + total,
+        )
+        if status != EFI_SUCCESS {
+            let _ = close_file_pair(opened.file, opened.root)
+            fail BootFailure { reason: "READ", status }
+        }
+        let got = chunk[0]
+        if got == 0u64 || got > remaining {
+            let _ = close_file_pair(opened.file, opened.root)
+            fail BootFailure { reason: "READ", status: 0u64 }
+        }
+        total += got
+    }
+    if total != opened.size {
+        let _ = close_file_pair(opened.file, opened.root)
+        fail BootFailure { reason: "READ", status: 0u64 }
+    }
+    let close_status = close_file_pair(opened.file, opened.root)
+    if close_status != EFI_SUCCESS {
+        fail BootFailure { reason: "CLOSE", status: close_status }
+    }
+    KernelFile { base, pages, size: opened.size }
+}
+
+/// Validate ELF, load at fixed KERNEL_BASE, copy, and free the source file pages.
+priv fn stage_kernel(bs: u64, file: KernelFile) -> LoadedKernel needs { std.Unsafe, Efi, PortIo } fails { BootFailure } {
+    let plan = validate_elf(file.base, file.size)
+    if plan.error != 0u64 {
+        fail elf_failure(plan.error)
+    }
+    if plan.span == 0u64 || plan.span > KERNEL_LIMIT - KERNEL_BASE || (plan.span & PAGE_MASK) != 0u64 {
+        fail BootFailure { reason: "SEGMENT_RANGE", status: 0u64 }
+    }
+    let pages = plan.span / PAGE_SIZE
+    let kernel_mem: [u64; 1] = [KERNEL_BASE]
+    let status = Efi.allocate_pages(
+        table_fn(bs, BS_ALLOCATE_PAGES), ALLOCATE_ADDRESS, EFI_LOADER_CODE,
+        pages, mut kernel_mem[0..1],
+    )
+    if status != EFI_SUCCESS {
+        fail BootFailure { reason: "ALLOC_KERNEL", status }
+    }
+    if kernel_mem[0] != KERNEL_BASE {
+        fail BootFailure { reason: "KERNEL_BASE", status: 0u64 }
+    }
+    copy_elf(file.base, plan)
+    serial("AORTA:ELF_LOADED\r\n")
+    let free_status = Efi.free_pages(table_fn(bs, BS_FREE_PAGES), file.base, file.pages)
+    if free_status != EFI_SUCCESS {
+        fail BootFailure { reason: "FREE_FILE", status: free_status }
+    }
+    LoadedKernel { size: pages * PAGE_SIZE, entry: plan.entry }
+}
+
+/// Allocate the kernel stack and the persistent BootInfo page in EfiLoaderData.
+priv fn allocate_regions(bs: u64) -> ResidentRegions needs { std.Unsafe, Efi } fails { BootFailure } {
+    let stack_pages = STACK_SIZE / PAGE_SIZE
+    let stack_mem: [u64; 1] = [0u64; 1]
+    let status = Efi.allocate_pages(
+        table_fn(bs, BS_ALLOCATE_PAGES), ALLOCATE_ANY_PAGES, EFI_LOADER_DATA,
+        stack_pages, mut stack_mem[0..1],
+    )
+    if status != EFI_SUCCESS {
+        fail BootFailure { reason: "ALLOC_STACK", status }
+    }
+    let stack_base = stack_mem[0]
+    if stack_base == 0u64 || !in_low_window(stack_base, STACK_SIZE) {
+        fail BootFailure { reason: "ALLOC_STACK", status: 0u64 }
+    }
+    let info_mem: [u64; 1] = [0u64; 1]
+    let status = Efi.allocate_pages(
+        table_fn(bs, BS_ALLOCATE_PAGES), ALLOCATE_ANY_PAGES, EFI_LOADER_DATA,
+        1u64, mut info_mem[0..1],
+    )
+    if status != EFI_SUCCESS {
+        fail BootFailure { reason: "ALLOC_INFO", status }
+    }
+    let info_base = info_mem[0]
+    if info_base == 0u64 || !in_low_window(info_base, PAGE_SIZE) {
+        fail BootFailure { reason: "ALLOC_INFO", status: 0u64 }
+    }
+    ResidentRegions { stack_base, stack_top: stack_base + STACK_SIZE, info_base }
+}
+
+/// Grow and fetch a page-aligned memory map into `map`, validating descriptors.
+priv fn acquire_map(bs: u64, mut map: MapState) needs { std.Unsafe, Efi } fails { BootFailure } {
+    let have_map: bool = false
+    while !have_map && map.grow_attempts < MAP_GROW_LIMIT {
+        if map.required > MAX_MAP_BYTES - MAP_SLACK_BYTES - PAGE_MASK {
+            fail BootFailure { reason: "MEMORY_MAP_SIZE", status: 0u64 }
+        }
+        let wanted = map.required + MAP_SLACK_BYTES
+        let pages = (wanted + PAGE_MASK) / PAGE_SIZE
+        let capacity = pages * PAGE_SIZE
+        if pages == 0u64 || capacity > MAX_MAP_BYTES {
+            fail BootFailure { reason: "MEMORY_MAP_SIZE", status: 0u64 }
+        }
+        if map.pages != pages {
+            if map.pages != 0u64 {
+                let free_status = Efi.free_pages(table_fn(bs, BS_FREE_PAGES), map.base, map.pages)
+                if free_status != EFI_SUCCESS {
+                    fail BootFailure { reason: "FREE_MEMORY_MAP", status: free_status }
+                }
+                map.base = 0u64
+                map.pages = 0u64
+            }
+            let map_mem: [u64; 1] = [0u64; 1]
+            let alloc_status = Efi.allocate_pages(
+                table_fn(bs, BS_ALLOCATE_PAGES), ALLOCATE_ANY_PAGES, EFI_LOADER_DATA,
+                pages, mut map_mem[0..1],
+            )
+            if alloc_status != EFI_SUCCESS {
+                fail BootFailure { reason: "ALLOC_MEMORY_MAP", status: alloc_status }
+            }
+            map.base = map_mem[0]
+            if map.base == 0u64 || !in_low_window(map.base, pages * PAGE_SIZE) {
+                fail BootFailure { reason: "ALLOC_MEMORY_MAP", status: 0u64 }
+            }
+            map.pages = pages
+        }
+
+        let size_slot: [u64; 1] = [capacity]
+        let key_slot: [u64; 1] = [0u64; 1]
+        let desc_slot: [u64; 1] = [0u64; 1]
+        let ver_slot: [u32; 1] = [0u32; 1]
+        let status = Efi.get_memory_map(
+            table_fn(bs, BS_GET_MEMORY_MAP), mut size_slot[0..1], map.base,
+            mut key_slot[0..1], mut desc_slot[0..1], mut ver_slot[0..1],
+        )
+        if status == EFI_BUFFER_TOO_SMALL {
+            map.required = size_slot[0]
+            map.grow_attempts += 1u64
+        } else if status != EFI_SUCCESS {
+            fail BootFailure { reason: "MEMORY_MAP", status }
+        } else {
+            let actual = size_slot[0]
+            let ds = desc_slot[0]
+            let dv = ver_slot[0].to_u64()
+            if ds < MIN_DESC_SIZE || ds > MAX_DESC_SIZE || ds % 8u64 != 0u64 {
+                fail BootFailure { reason: "MEMORY_MAP_DESC", status: 0u64 }
+            }
+            if dv != EXPECTED_DESC_VERSION {
+                fail BootFailure { reason: "MEMORY_MAP_VERSION", status: 0u64 }
+            }
+            if actual == 0u64 || actual > capacity || actual > MAX_MAP_BYTES || actual % ds != 0u64 {
+                fail BootFailure { reason: "MEMORY_MAP", status: 0u64 }
+            }
+            map.size = actual
+            map.key = key_slot[0]
+            map.desc_size = ds
+            map.desc_version = dv
+            have_map = true
+        }
+    }
+    if !have_map {
+        fail BootFailure { reason: "MEMORY_MAP", status: 0u64 }
+    }
+}
+
+/// Acquire the final memory map and exit boot services with bounded key retries.
+/// No serial or non-memory firmware service runs between a successful GetMemoryMap and EBS.
+priv fn exit_boot_services(
+    bs: u64, image: u64, info_base: u64, mut boot_info: BootInfo,
+) -> FinalMap needs { std.Unsafe, Efi, PortIo } fails { BootFailure } {
+    let probe_size: [u64; 1] = [0u64; 1]
+    let probe_key: [u64; 1] = [0u64; 1]
+    let probe_desc: [u64; 1] = [0u64; 1]
+    let probe_ver: [u32; 1] = [0u32; 1]
+    let status = Efi.get_memory_map(
+        table_fn(bs, BS_GET_MEMORY_MAP), mut probe_size[0..1], 0u64,
+        mut probe_key[0..1], mut probe_desc[0..1], mut probe_ver[0..1],
+    )
+    if status != EFI_BUFFER_TOO_SMALL {
+        fail BootFailure { reason: "MEMORY_MAP", status }
+    }
+
+    let map: MapState = MapState {
+        base: 0u64,
+        pages: 0u64,
+        required: probe_size[0],
+        grow_attempts: 0u64,
+        size: 0u64,
+        key: 0u64,
+        desc_size: 0u64,
+        desc_version: 0u64,
+    }
+    let attempts: u64 = 0u64
+    while attempts < EBS_MAX_ATTEMPTS {
+        acquire_map(bs, mut map)?
+        boot_info.map_base = map.base
+        boot_info.map_size = map.size
+        boot_info.desc_size = map.desc_size
+        boot_info.desc_version = map.desc_version
+        if !valid_boot_info(boot_info) {
+            fail BootFailure { reason: "BOOT_INFO", status: 0u64 }
+        }
+        std.ffi.MutPtr.from_raw<BootInfo>(info_base).write(boot_info)
+
+        attempts += 1u64
+        let ebs_status = Efi.exit_boot_services(table_fn(bs, BS_EXIT_BOOT_SERVICES), image, map.key)
+        if ebs_status == EFI_SUCCESS {
+            return FinalMap { size: map.size, desc_size: map.desc_size, desc_version: map.desc_version }
+        }
+        if ebs_status != EFI_INVALID_PARAMETER || attempts >= EBS_MAX_ATTEMPTS {
+            fail BootFailure { reason: "EBS", status: ebs_status }
+        }
+        log_ebs_retry(attempts)
+    }
+    fail BootFailure { reason: "EBS", status: EFI_INVALID_PARAMETER }
+}
+
+/// Run the complete boot sequence; failures unwind to the serial reporter in uefi_boot.
+priv fn boot_sequence(image: u64, table: u64) -> u64 needs { std.Unsafe, Efi, PortIo, Handoff } fails { BootFailure } {
+    verify_console(image, table)?
+    serial("AORTA:BLOOD_BOOTLOADER_OK\r\n")
+
+    let bs = read_u64(table + ST_BOOT_SERVICES)
+    if bs == 0u64 || read_u64(bs) != BOOT_SERVICES_SIGNATURE {
+        fail BootFailure { reason: "BOOT_SERVICES", status: 0u64 }
+    }
+    let status = Efi.set_watchdog_timer(
+        table_fn(bs, BS_SET_WATCHDOG_TIMER), 0u64, 0u64, 0u64, 0u64,
+    )
+    if status != EFI_SUCCESS {
+        fail BootFailure { reason: "WATCHDOG", status }
+    }
+
+    let boot_info = setup_video(bs)?
+    let opened = open_kernel(bs, image)?
+    let file = read_kernel(bs, opened)?
+    let kernel = stage_kernel(bs, file)?
+    boot_info.kernel_base = KERNEL_BASE
+    boot_info.kernel_size = kernel.size
+    boot_info.entry = kernel.entry
+
+    let regions = allocate_regions(bs)?
+    boot_info.stack_base = regions.stack_base
+    boot_info.stack_size = STACK_SIZE
+
+    let final_map = exit_boot_services(bs, image, regions.info_base, mut boot_info)?
+    Handoff.disable()
+    log_memory_map(final_map.size, final_map.desc_size, final_map.desc_version)
+    serial("AORTA:MEMORY_MAP_READY\r\n")
+    serial("AORTA:EXIT_BOOT_SERVICES_OK\r\n")
+    Handoff.enter(boot_info.entry, regions.info_base, regions.stack_top)
+    halt()
+    EFI_LOAD_ERROR
+}
+
+/// Full boot orchestration: validate, locate/load kernel, exit boot services, enter kernel.
+priv fn uefi_boot(image: u64, table: u64) -> u64 needs { std.Unsafe, Efi, PortIo, Handoff } {
+    serial_init()
+    serial("AORTA:BOOTLOADER_ENTRY\r\n")
+    log_version_arch()
+    return boot_sequence(image, table) catch {
+        BootFailure { reason, status } => fatal(reason, status)
+    }
+}

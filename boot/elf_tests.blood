@@ -1,0 +1,247 @@
+namespace aorta;
+
+priv const FIXTURE_CAP: u64 = 0x4000u64
+/// File layout: headers before 4096, RX text at 0x1000, R rodata at 0x2000, RW data at 0x3000.
+priv const FIXTURE_SIZE: u64 = 0x3010u64
+priv const FIXTURE_ENTRY: u64 = 0x180u64
+
+priv fn peek_u8(base: u64, offset: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(base).byte_add(offset).read() }
+
+priv fn poke_u8(base: u64, offset: u64, value: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(base).byte_add(offset).write(value) }
+
+priv fn peek_field(base: u64, offset: u64, width: u64) -> u64 needs { std.Unsafe } {
+    let out: u64 = 0u64
+    let i: u64 = 0u64
+    while i < width {
+        out = out | (peek_u8(base, offset + i).to_u64() << (i * 8u64))
+        i += 1u64
+    }
+    out
+}
+
+priv fn poke_field(base: u64, offset: u64, width: u64, value: u64) needs { std.Unsafe } {
+    let i: u64 = 0u64
+    while i < width {
+        poke_u8(base, offset + i, ((value >> (i * 8u64)) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+}
+
+priv fn phdr_at(index: u64) -> u64 {
+    64u64 + index * 56u64
+}
+
+priv fn poke_phdr(base: u64, index: u64, flags: u64, offset: u64, vaddr: u64, filesz: u64, memsz: u64) needs { std.Unsafe } {
+    let at: u64 = phdr_at(index)
+    poke_field(base, at + 0u64, 4u64, 1u64)
+    poke_field(base, at + 4u64, 4u64, flags)
+    poke_field(base, at + 8u64, 8u64, offset)
+    poke_field(base, at + 16u64, 8u64, vaddr)
+    poke_field(base, at + 24u64, 8u64, vaddr)
+    poke_field(base, at + 32u64, 8u64, filesz)
+    poke_field(base, at + 40u64, 8u64, memsz)
+    poke_field(base, at + 48u64, 8u64, 4096u64)
+}
+
+priv fn fill_range(base: u64, start: u64, count: u64, value: u8) needs { std.Unsafe } {
+    let i: u64 = 0u64
+    while i < count {
+        poke_u8(base, start + i, value)
+        i += 1u64
+    }
+}
+
+/// Build the canonical Aorta fixture and return its file size.
+priv fn build_fixture(base: u64) -> u64 needs { std.Unsafe } {
+    fill_range(base, 0u64, FIXTURE_CAP, 0xAAu8)
+    fill_range(base, 0u64, 16u64, 0u8)
+    poke_field(base, 0u64, 8u64, 0x00010102464C457Fu64)
+    poke_field(base, 16u64, 2u64, 2u64)
+    poke_field(base, 18u64, 2u64, 62u64)
+    poke_field(base, 20u64, 4u64, 1u64)
+    poke_field(base, 24u64, 8u64, KERNEL_BASE + FIXTURE_ENTRY)
+    poke_field(base, 32u64, 8u64, 64u64)
+    poke_field(base, 40u64, 8u64, 0u64)
+    poke_field(base, 48u64, 4u64, 0u64)
+    poke_field(base, 52u64, 2u64, 64u64)
+    poke_field(base, 54u64, 2u64, 56u64)
+    poke_field(base, 56u64, 2u64, 3u64)
+    poke_field(base, 58u64, 6u64, 0u64)
+    poke_phdr(base, 0u64, 5u64, 0x1000u64, KERNEL_BASE, 0x200u64, 0x400u64)
+    poke_phdr(base, 1u64, 4u64, 0x2000u64, KERNEL_BASE + 0x1000u64, 0x20u64, 0x20u64)
+    poke_phdr(base, 2u64, 6u64, 0x3000u64, KERNEL_BASE + 0x2000u64, 0x10u64, 0x300u64)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        poke_u8(base, 0x1000u64 + FIXTURE_ENTRY + i, (0x90u64 + i).to_u8())
+        i += 1u64
+    }
+    i = 0u64
+    while i < 0x20u64 {
+        poke_u8(base, 0x2000u64 + i, (0x40u64 + i).to_u8())
+        i += 1u64
+    }
+    i = 0u64
+    while i < 0x10u64 {
+        poke_u8(base, 0x3000u64 + i, (0xC0u64 + i).to_u8())
+        i += 1u64
+    }
+    FIXTURE_SIZE
+}
+
+priv fn fixture_error(base: u64, size: u64) -> u64 needs { std.Unsafe } {
+    validate_elf(base, size).error
+}
+
+priv fn check_mut(base: u64, size: u64, off: u64, width: u64, value: u64, want: u64)
+    needs { std.r#test.Asserts, std.Unsafe } {
+    let old: u64 = peek_field(base, off, width)
+    poke_field(base, off, width, value)
+    assert fixture_error(base, size) == want
+    poke_field(base, off, width, old)
+}
+
+priv fn check_mut_pair(base: u64, size: u64, o1: u64, v1: u64, o2: u64, v2: u64, want: u64)
+    needs { std.r#test.Asserts, std.Unsafe } {
+    let a: u64 = peek_field(base, o1, 8u64)
+    let b: u64 = peek_field(base, o2, 8u64)
+    poke_field(base, o1, 8u64, v1)
+    poke_field(base, o2, 8u64, v2)
+    assert fixture_error(base, size) == want
+    poke_field(base, o1, 8u64, a)
+    poke_field(base, o2, 8u64, b)
+}
+
+priv fn assert_range_equal(a: u64, ao: u64, b: u64, bo: u64, n: u64)
+    needs { std.r#test.Asserts, std.Unsafe } {
+    let i: u64 = 0u64
+    while i < n {
+        assert peek_u8(a, ao + i) == peek_u8(b, bo + i)
+        i += 1u64
+    }
+}
+
+priv fn assert_range_value(base: u64, off: u64, n: u64, value: u8)
+    needs { std.r#test.Asserts, std.Unsafe } {
+    let i: u64 = 0u64
+    while i < n {
+        assert peek_u8(base, off + i) == value
+        i += 1u64
+    }
+}
+
+test "valid fixture plans KERNEL_BASE entry/span and entry must be file-backed text" {
+    provide { std.Unsafe } {
+        let arena: std.arena.SlabArena = std.arena.SlabArena.with_min_bytes(0x8000u64)
+        let f: u64 = arena.alloc_bytes(FIXTURE_CAP, 4096u64)
+        let sz: u64 = build_fixture(f)
+        let plan = validate_elf(f, sz)
+        assert plan.error == 0u64 && plan.entry == KERNEL_BASE + FIXTURE_ENTRY && plan.span == 0x3000u64
+        check_mut(f, sz, 24u64, 8u64, KERNEL_BASE, 0u64)
+        check_mut(f, sz, 24u64, 8u64, KERNEL_BASE + 0x1FFu64, 0u64)
+        for bad: u64 in [KERNEL_BASE + 0x200u64, KERNEL_BASE + 0x300u64, KERNEL_BASE + 0x1000u64, 0u64, KERNEL_BASE - 1u64, std.u64.MAX] {
+            check_mut(f, sz, 24u64, 8u64, bad, 8u64)
+        }
+
+        // Errors 1-4: header presence, magic, architecture, class/data/version/type.
+        assert validate_elf(0u64, sz).error == 1u64 && validate_elf(f, 0u64).error == 1u64 && validate_elf(f, 63u64).error == 1u64
+        let k: u64 = 0u64
+        while k < 4u64 {
+            check_mut(f, sz, k, 1u64, (peek_u8(f, k) ^ 0x5Au8).to_u64(), 2u64)
+            k += 1u64
+        }
+        for m: u64 in [0u64, 3u64, 183u64, 0xFFFFu64] { check_mut(f, sz, 18u64, 2u64, m, 3u64) }
+        check_mut(f, sz, 4u64, 1u64, 1u64, 4u64)
+        check_mut(f, sz, 5u64, 1u64, 2u64, 4u64)
+        check_mut(f, sz, 6u64, 1u64, 0u64, 4u64)
+        check_mut(f, sz, 16u64, 2u64, 3u64, 4u64)
+        check_mut(f, sz, 20u64, 4u64, 0u64, 4u64)
+        assert fixture_error(f, sz) == 0u64
+        arena.free()
+    }
+}
+
+test "errors 5-7 reject malformed header/PHDR, file layout, virtual layout, flags, and limit" {
+    provide { std.Unsafe } {
+        let arena: std.arena.SlabArena = std.arena.SlabArena.with_min_bytes(0x8000u64)
+        let f: u64 = arena.alloc_bytes(FIXTURE_CAP, 4096u64)
+        let sz: u64 = build_fixture(f)
+        check_mut(f, sz, 52u64, 2u64, 63u64, 5u64)
+        check_mut(f, sz, 54u64, 2u64, 55u64, 5u64)
+        check_mut(f, sz, 56u64, 2u64, 4u64, 5u64)
+        for phoff: u64 in [0u64, 56u64, 65u64, std.u64.MAX, 0xF80u64, 0x1000u64] {
+            check_mut(f, sz, 32u64, 8u64, phoff, 5u64)
+        }
+        assert validate_elf(f, 64u64).error == 5u64 && validate_elf(f, 231u64).error == 5u64 && validate_elf(f, 232u64).error == 6u64
+        for k: u64 in 0..3u64 { check_mut(f, sz, phdr_at(k), 4u64, 4u64, 5u64) }
+        check_mut(f, sz, phdr_at(0u64) + 40u64, 8u64, 0u64, 6u64)
+        check_mut(f, sz, phdr_at(1u64) + 32u64, 8u64, 0x21u64, 6u64)
+        for off: u64 in [0u64, 0x1001u64, 0x2000u64] { check_mut(f, sz, phdr_at(0u64) + 8u64, 8u64, off, 6u64) }
+        for off: u64 in [0x1000u64, 0u64] { check_mut(f, sz, phdr_at(1u64) + 8u64, 8u64, off, 6u64) }
+        // Text file bytes extend into rodata's file region.
+        check_mut_pair(f, sz, phdr_at(0u64) + 32u64, 0x1200u64, phdr_at(0u64) + 40u64, 0x2000u64, 6u64)
+        check_mut(f, sz, phdr_at(2u64) + 32u64, 8u64, 0x11u64, 6u64)
+        check_mut(f, sz, phdr_at(2u64) + 8u64, 8u64, std.u64.MAX - 8u64, 6u64)
+        check_mut_pair(f, sz, phdr_at(2u64) + 32u64, std.u64.MAX, phdr_at(2u64) + 40u64, std.u64.MAX, 6u64)
+        for a: u64 in [0u64, 2048u64, 8192u64] { check_mut(f, sz, phdr_at(0u64) + 48u64, 8u64, a, 7u64) }
+        check_mut(f, sz, phdr_at(1u64) + 24u64, 8u64, KERNEL_BASE + 0x1001u64, 7u64)
+        check_mut_pair(f, sz, phdr_at(0u64) + 16u64, KERNEL_BASE + 0x1000u64, phdr_at(0u64) + 24u64, KERNEL_BASE + 0x1000u64, 7u64)
+        check_mut_pair(f, sz, phdr_at(0u64) + 16u64, KERNEL_BASE + 1u64, phdr_at(0u64) + 24u64, KERNEL_BASE + 1u64, 7u64)
+        check_mut_pair(f, sz, phdr_at(1u64) + 16u64, KERNEL_BASE + 0x2000u64, phdr_at(1u64) + 24u64, KERNEL_BASE + 0x2000u64, 7u64)
+        check_mut(f, sz, phdr_at(0u64) + 40u64, 8u64, 0x1800u64, 7u64)
+        for fl: u64 in [4u64, 6u64, 7u64, 0u64, 0xFFu64] { check_mut(f, sz, phdr_at(0u64) + 4u64, 4u64, fl, 7u64) }
+        for fl: u64 in [5u64, 6u64, 0xFFu64] { check_mut(f, sz, phdr_at(1u64) + 4u64, 4u64, fl, 7u64) }
+        for fl: u64 in [4u64, 5u64, 0xFFu64] { check_mut(f, sz, phdr_at(2u64) + 4u64, 4u64, fl, 7u64) }
+        check_mut(f, sz, phdr_at(2u64) + 40u64, 8u64, 0xFFE001u64, 7u64)
+        poke_field(f, phdr_at(2u64) + 40u64, 8u64, 0xFFE000u64)
+        let plan = validate_elf(f, sz)
+        assert plan.error == 0u64 && plan.span == KERNEL_LIMIT - KERNEL_BASE
+        poke_field(f, phdr_at(2u64) + 40u64, 8u64, 0x300u64)
+        check_mut(f, sz, phdr_at(2u64) + 40u64, 8u64, std.u64.MAX, 7u64)
+        assert fixture_error(f, sz) == 0u64
+        arena.free()
+    }
+}
+
+test "copy_elf_to zeroes BSS/padding, copies file bytes, bounds writes, and ignores bad plans" {
+    provide { std.Unsafe } {
+        let arena: std.arena.SlabArena = std.arena.SlabArena.with_min_bytes(0x10000u64)
+        let src: u64 = arena.alloc_bytes(FIXTURE_CAP, 64u64)
+        let dest: u64 = arena.alloc_bytes(FIXTURE_CAP, 64u64)
+        let sz: u64 = build_fixture(src)
+        let plan = validate_elf(src, sz)
+        assert plan.error == 0u64 && plan.span == 0x3000u64
+        fill_range(dest, 0u64, 0x3020u64, 0x5Au8)
+        copy_elf_to(src, plan, dest)
+        assert_range_equal(dest, 0u64, src, 0x1000u64, 0x200u64)
+        assert peek_u8(dest, FIXTURE_ENTRY) == 0x90u8
+        assert_range_value(dest, 0x200u64, 0xE00u64, 0u8)
+        assert_range_equal(dest, 0x1000u64, src, 0x2000u64, 0x20u64)
+        assert_range_value(dest, 0x1020u64, 0xFE0u64, 0u8)
+        assert_range_equal(dest, 0x2000u64, src, 0x3000u64, 0x10u64)
+        assert_range_value(dest, 0x2010u64, 0xFF0u64, 0u8)
+        assert_range_value(dest, 0x3000u64, 0x20u64, 0x5Au8)
+        assert peek_u8(src, 0x1180u64) == 0x90u8 && peek_u8(src, 0x2000u64) == 0x40u8 && peek_u8(src, 0x3000u64) == 0xC0u8
+
+        // Pure-BSS data segment: file bytes at its offset must not be copied.
+        poke_field(src, phdr_at(2u64) + 32u64, 8u64, 0u64)
+        let bss_plan = validate_elf(src, sz)
+        assert bss_plan.error == 0u64 && bss_plan.span == 0x3000u64
+        fill_range(dest, 0u64, 0x3020u64, 0x5Au8)
+        copy_elf_to(src, bss_plan, dest)
+        assert_range_equal(dest, 0u64, src, 0x1000u64, 0x200u64)
+        assert_range_equal(dest, 0x1000u64, src, 0x2000u64, 0x20u64)
+        assert_range_value(dest, 0x2000u64, 0x1000u64, 0u8)
+        assert peek_u8(dest, 0x3000u64) == 0x5Au8
+
+        // Invalid plans write nothing, including through the KERNEL_BASE wrapper.
+        poke_field(src, 24u64, 8u64, 0u64)
+        let bad_plan = validate_elf(src, sz)
+        assert bad_plan.error == 8u64 && bad_plan.span == 0u64
+        fill_range(dest, 0u64, 0x20u64, 0x5Au8)
+        copy_elf_to(src, bad_plan, dest)
+        copy_elf(src, bad_plan)
+        copy_elf_to(src, bad_plan, 0u64)
+        assert_range_value(dest, 0u64, 0x20u64, 0x5Au8)
+        arena.free()
+    }
+}

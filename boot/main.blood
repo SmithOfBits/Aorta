@@ -1,0 +1,15 @@
+namespace aorta;
+
+/// Aorta UEFI x64 bootloader entry.
+@export("aorta_efi_main")
+pub fn efi_main(image: u64, table: u64) -> u64 {
+    provide { PortIo } {
+        provide { std.Unsafe } {
+            provide { Efi } {
+                provide { Handoff } {
+                    uefi_boot(image, table)
+                }
+            }
+        }
+    }
+}

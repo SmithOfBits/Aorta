@@ -1,0 +1,272 @@
+/// Aorta M2 fixed-address x86_64 SysV kernel entry and memory-map validation.
+namespace aorta;
+
+priv const KERNEL_EFI_PAGE_SIZE: u64 = 4096u64;
+priv const KERNEL_EFI_PAGE_MASK: u64 = 4095u64;
+priv const KERNEL_EFI_DESC_TYPE_OFFSET: u64 = 0u64;
+priv const KERNEL_EFI_DESC_PHYS_OFFSET: u64 = 8u64;
+priv const KERNEL_EFI_DESC_PAGES_OFFSET: u64 = 24u64;
+priv const KERNEL_EFI_DESC_MIN_SIZE: u64 = 40u64;
+priv const KERNEL_EFI_DESC_VERSION: u64 = 1u64;
+priv const KERNEL_EFI_LOADER_CODE: u32 = 1u32;
+priv const KERNEL_EFI_LOADER_DATA: u32 = 2u32;
+priv const KERNEL_EFI_CONVENTIONAL_MEMORY: u32 = 7u32;
+priv const KERNEL_RFLAGS_IF: u64 = 0x200u64;
+priv const KERNEL_RFLAGS_DF: u64 = 0x400u64;
+
+/// Kernel-side asm helpers: RFLAGS, RSP, and actual `.bss` section bounds.
+priv extern service KernelSys {
+    fn cpu_flags() -> u64 = "aorta_cpu_flags";
+    fn stack_pointer() -> u64 = "aorta_stack_pointer";
+    fn bss_start() -> u64 = "aorta_bss_start_addr";
+    fn bss_end() -> u64 = "aorta_bss_end_addr";
+}
+
+@derive(Copy)
+priv struct MapSummary {
+    priv descriptors: u64,
+    priv conventional_pages: u64,
+    priv conventional_regions: u64,
+}
+
+@derive(Copy)
+priv struct MapOwnership {
+    priv kernel_in_loader_code: bool,
+    priv stack_in_loader_data: bool,
+}
+
+priv fn map_ownership_start() -> MapOwnership {
+    MapOwnership { kernel_in_loader_code: false, stack_in_loader_data: false }
+}
+
+priv fn map_ownership_complete(state: MapOwnership) -> bool {
+    state.kernel_in_loader_code && state.stack_in_loader_data
+}
+
+/// Keep the per-descriptor range/type checks out of line: inlining them into the
+/// map loop triggers an LLVM 21 O1 InstCombine fixpoint failure.
+@inline(never)
+priv fn map_ownership_step(
+    state: MapOwnership,
+    dtype: u32,
+    phys: u64,
+    desc_end: u64,
+    kernel_base: u64,
+    kernel_end: u64,
+    stack_base: u64,
+    stack_end: u64,
+) -> Option<MapOwnership> {
+    if dtype == KERNEL_EFI_CONVENTIONAL_MEMORY {
+        if ranges_overlap(phys, desc_end, kernel_base, kernel_end) || ranges_overlap(phys, desc_end, stack_base, stack_end) {
+            return Option.None
+        }
+        return Option.Some(state)
+    }
+    let kernel_here: bool = state.kernel_in_loader_code
+        || (dtype == KERNEL_EFI_LOADER_CODE && phys <= kernel_base && kernel_end <= desc_end)
+    let stack_here: bool = state.stack_in_loader_data
+        || (dtype == KERNEL_EFI_LOADER_DATA && phys <= stack_base && stack_end <= desc_end)
+    Option.Some(MapOwnership { kernel_in_loader_code: kernel_here, stack_in_loader_data: stack_here })
+}
+
+priv fn map_checked_add(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b { return Option.None }
+    Option.Some(a + b)
+}
+
+priv fn map_checked_pages_bytes(pages: u64) -> Option<u64> {
+    if pages > std.u64.MAX / KERNEL_EFI_PAGE_SIZE { return Option.None }
+    Option.Some(pages * KERNEL_EFI_PAGE_SIZE)
+}
+
+priv fn map_checked_range_end(base: u64, pages: u64) -> Option<u64> {
+    let .Some(bytes) = map_checked_pages_bytes(pages) else { return Option.None }
+    map_checked_add(base, bytes)
+}
+
+priv fn map_page_geometry_ok(phys_start: u64, num_pages: u64) -> bool {
+    num_pages != 0u64 && (phys_start & KERNEL_EFI_PAGE_MASK) == 0u64
+}
+
+priv fn map_descriptor_count(map_size: u64, desc_size: u64) -> Option<u64> {
+    if desc_size < KERNEL_EFI_DESC_MIN_SIZE || desc_size % 8u64 != 0u64 { return Option.None }
+    if map_size == 0u64 || map_size < desc_size { return Option.None }
+    if map_size % desc_size != 0u64 { return Option.None }
+    Option.Some(map_size / desc_size)
+}
+
+priv fn map_account_descriptor(summary: MapSummary, desc_type: u32, phys_start: u64, num_pages: u64) -> Option<MapSummary> {
+    if !map_page_geometry_ok(phys_start, num_pages) { return Option.None }
+    let .Some(_) = map_checked_range_end(phys_start, num_pages) else { return Option.None }
+    if summary.descriptors == std.u64.MAX { return Option.None }
+    let descriptors = summary.descriptors + 1u64
+    if desc_type == KERNEL_EFI_CONVENTIONAL_MEMORY {
+        if summary.conventional_pages > std.u64.MAX - num_pages { return Option.None }
+        if summary.conventional_regions == std.u64.MAX { return Option.None }
+        return Option.Some(MapSummary {
+            descriptors,
+            conventional_pages: summary.conventional_pages + num_pages,
+            conventional_regions: summary.conventional_regions + 1u64,
+        })
+    }
+    Option.Some(MapSummary {
+        descriptors,
+        conventional_pages: summary.conventional_pages,
+        conventional_regions: summary.conventional_regions,
+    })
+}
+
+/// BootInfo.gating guarantees map_base is page aligned and desc_size is a multiple of 8,
+/// so descriptor fields can be read as aligned u32/u64 values.
+priv fn map_read_u32(addr: u64) -> u32 needs { std.Unsafe } {
+    if addr == 0u64 { return 0u32 }
+    std.ffi.Ptr.from_raw<u32>(addr).read()
+}
+
+priv fn map_read_u64(addr: u64) -> u64 needs { std.Unsafe } {
+    if addr == 0u64 { return 0u64 }
+    std.ffi.Ptr.from_raw<u64>(addr).read()
+}
+
+priv fn kernel_read_byte(addr: u64) -> u8 needs { std.Unsafe } {
+    if addr == 0u64 { return 0u8 }
+    std.ffi.Ptr.from_raw<u8>(addr).read()
+}
+
+priv fn map_inspect(boot: BootInfo) -> Option<MapSummary> needs { std.Unsafe } {
+    if boot.desc_version != KERNEL_EFI_DESC_VERSION { return Option.None }
+    if boot.map_base == 0u64 { return Option.None }
+    let .Some(_) = map_checked_add(boot.map_base, boot.map_size) else { return Option.None }
+    let .Some(count) = map_descriptor_count(boot.map_size, boot.desc_size) else { return Option.None }
+    if boot.kernel_base != KERNEL_BASE || boot.kernel_size == 0u64 { return Option.None }
+    let .Some(kernel_end) = map_checked_add(boot.kernel_base, boot.kernel_size) else { return Option.None }
+    if boot.entry < boot.kernel_base || boot.entry >= kernel_end { return Option.None }
+    if boot.stack_base == 0u64 || boot.stack_size != STACK_SIZE { return Option.None }
+    let .Some(stack_end) = map_checked_add(boot.stack_base, boot.stack_size) else { return Option.None }
+    let ownership = map_ownership_start()
+    let summary = MapSummary { descriptors: 0u64, conventional_pages: 0u64, conventional_regions: 0u64 }
+    let offset: u64 = 0u64
+    let index: u64 = 0u64
+    while index < count {
+        let desc = boot.map_base + offset
+        let dtype: u32 = map_read_u32(desc + KERNEL_EFI_DESC_TYPE_OFFSET)
+        let phys: u64 = map_read_u64(desc + KERNEL_EFI_DESC_PHYS_OFFSET)
+        let pages: u64 = map_read_u64(desc + KERNEL_EFI_DESC_PAGES_OFFSET)
+        if !map_page_geometry_ok(phys, pages) { return Option.None }
+        let .Some(desc_end) = map_checked_range_end(phys, pages) else { return Option.None }
+        let .Some(next_ownership) = map_ownership_step(ownership, dtype, phys, desc_end, boot.kernel_base, kernel_end, boot.stack_base, stack_end) else {
+            return Option.None
+        }
+        ownership = next_ownership
+        let .Some(next_summary) = map_account_descriptor(summary, dtype, phys, pages) else { return Option.None }
+        summary = next_summary
+        offset += boot.desc_size
+        index += 1u64
+    }
+    if offset != boot.map_size { return Option.None }
+    if !map_ownership_complete(ownership) { return Option.None }
+    Option.Some(summary)
+}
+
+priv fn kernel_boot_info_readable(info: u64) -> bool {
+    info != 0u64 && (info & KERNEL_EFI_PAGE_MASK) == 0u64 && in_low_window(info, BOOT_SIZE)
+}
+
+priv fn kernel_cpu_state_ok() -> bool needs { KernelSys } {
+    let flags = KernelSys.cpu_flags()
+    (flags & KERNEL_RFLAGS_IF) == 0u64 && (flags & KERNEL_RFLAGS_DF) == 0u64
+}
+
+priv fn kernel_stack_state_ok(boot: BootInfo) -> bool needs { KernelSys } {
+    if boot.stack_base == 0u64 || boot.stack_size != STACK_SIZE { return false }
+    if boot.stack_size > std.u64.MAX - boot.stack_base { return false }
+    let stack_top = boot.stack_base + boot.stack_size
+    let sp = KernelSys.stack_pointer()
+    sp > boot.stack_base && sp <= stack_top
+}
+
+priv fn kernel_bss_is_zero() -> bool needs { std.Unsafe, KernelSys } {
+    let start = KernelSys.bss_start()
+    let end = KernelSys.bss_end()
+    if start == 0u64 || end <= start { return false }
+    let len = end - start
+    let i: u64 = 0u64
+    while i < len {
+        if kernel_read_byte(start + i) != 0u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn kernel_panic(reason: str) -> u64 needs { PortIo } {
+    serial("AORTA:PANIC:")
+    serial(reason)
+    serial("\r\n")
+    halt()
+    0u64
+}
+
+/// Re-read the immutable, already-validated BootInfo after the root checks.
+/// @inline(never) plus destructure/reconstruct avoids an LLVM 21 O1 InstCombine
+/// fixpoint failure and a reachable 144-byte aggregate memcpy in freestanding code.
+@inline(never)
+priv fn kernel_map_from_info(info: u64) -> Option<MapSummary> needs { std.Unsafe } {
+    if !kernel_boot_info_readable(info) { return Option.None }
+    let BootInfo { magic, version, size, fb_base, fb_size, width, height, stride, pixel_format, map_base, map_size, desc_size, desc_version, kernel_base, kernel_size, entry, stack_base, stack_size } = std.ffi.Ptr.from_raw<BootInfo>(info).read()
+    let boot = BootInfo { magic, version, size, fb_base, fb_size, width, height, stride, pixel_format, map_base, map_size, desc_size, desc_version, kernel_base, kernel_size, entry, stack_base, stack_size }
+    map_inspect(boot)
+}
+
+/// Re-read the immutable, already-validated BootInfo for rendering; same LLVM 21
+/// O1 and aggregate-copy constraints as kernel_map_from_info.
+@inline(never)
+priv fn kernel_render_from_info(info: u64, pages: u64, count: u64) -> bool needs { std.Unsafe, Video } {
+    if !kernel_boot_info_readable(info) { return false }
+    let BootInfo { magic, version, size, fb_base, fb_size, width, height, stride, pixel_format, map_base, map_size, desc_size, desc_version, kernel_base, kernel_size, entry, stack_base, stack_size } = std.ffi.Ptr.from_raw<BootInfo>(info).read()
+    let boot = BootInfo { magic, version, size, fb_base, fb_size, width, height, stride, pixel_format, map_base, map_size, desc_size, desc_version, kernel_base, kernel_size, entry, stack_base, stack_size }
+    render_screen(boot, pages, count)
+}
+
+priv fn kernel_run(info: u64) -> u64 needs { std.Unsafe, PortIo, Video, KernelSys } {
+    serial_init()
+    serial("AORTA:KERNEL_ENTRY\r\n")
+    if !kernel_cpu_state_ok() { return kernel_panic("CPU") }
+    if !kernel_boot_info_readable(info) { return kernel_panic("BOOTINFO") }
+    let boot: BootInfo = std.ffi.Ptr.from_raw<BootInfo>(info).read()
+    if !valid_boot_info(boot) { return kernel_panic("BOOTINFO") }
+    if !kernel_stack_state_ok(boot) { return kernel_panic("STACK") }
+    if !kernel_bss_is_zero() { return kernel_panic("BSS") }
+    serial("AORTA:BLOOD_KERNEL_OK\r\n")
+
+    let .Some(summary) = kernel_map_from_info(info) else { return kernel_panic("MAP") }
+    serial("AORTA-MEM:DESCRIPTORS=")
+    serial_number(summary.descriptors)
+    serial(" CONVENTIONAL_PAGES=")
+    serial_number(summary.conventional_pages)
+    serial(" CONVENTIONAL_REGIONS=")
+    serial_number(summary.conventional_regions)
+    serial("\r\n")
+
+    if !kernel_render_from_info(info, summary.conventional_pages, summary.descriptors) {
+        return kernel_panic("FRAMEBUFFER")
+    }
+    serial("AORTA:FRAMEBUFFER_OK\r\n")
+    serial("AORTA:MEMORY_MAP_OK\r\n")
+    serial("AORTA:BOOT_SUCCESS\r\n")
+    halt()
+    0u64
+}
+
+/// M2 entry: validate CPU/protocol/stack/BSS, inspect the UEFI memory map, render, then halt.
+@export("aorta_kernel_main")
+pub fn kernel_main(info: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { PortIo } {
+            provide { Video } {
+                provide { KernelSys } {
+                    kernel_run(info)
+                }
+            }
+        }
+    }
+}

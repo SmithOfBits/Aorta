@@ -1,0 +1,135 @@
+/// Host-side protocol tests; no firmware or hardware services.
+namespace aorta;
+
+/// Minimal valid handoff with a padded framebuffer stride.
+priv fn valid_info() -> BootInfo {
+    BootInfo {
+        fb_base: 0x10000000, fb_size: 2_457_600, width: 800, height: 600, stride: 1024, pixel_format: 1,
+        map_base: 0x00200000, map_size: 4096, desc_size: 64, desc_version: 1,
+        kernel_size: 0x2000, entry: 0x02000100, stack_base: 0x00100000,
+    }
+}
+
+priv fn bad(info: BootInfo) -> bool { !valid_boot_info(info) }
+
+priv fn bad_fb(info: BootInfo) -> bool { !valid_framebuffer(info) && !valid_boot_info(info) }
+
+test "protocol: constants, defaults, and 144-byte wire layout" {
+    assert KERNEL_BASE == 0x02000000 && KERNEL_LIMIT == 0x03000000 && STACK_SIZE == 65536
+    assert BOOT_MAGIC == 0x3130304154524F41 && BOOT_VERSION == 1 && BOOT_SIZE == 144
+    assert std.mem.size_of<BootInfo>() == 144 && std.mem.align_of<BootInfo>() == 8
+    let d: BootInfo = BootInfo {}
+    assert d.magic == BOOT_MAGIC && d.version == BOOT_VERSION && d.size == BOOT_SIZE
+    assert d.kernel_base == KERNEL_BASE && d.kernel_size == 0 && d.entry == 0
+    assert d.stack_base == 0 && d.stack_size == STACK_SIZE
+    assert d.fb_base == 0 && d.fb_size == 0 && d.width == 0 && d.height == 0 && d.stride == 0 && d.pixel_format == 0
+    assert d.map_base == 0 && d.map_size == 0 && d.desc_size == 0 && d.desc_version == 0
+    assert !valid_framebuffer(d) && !valid_boot_info(d)
+}
+
+test "protocol: valid handoffs, padded stride, limits, and window boundaries" {
+    let b: BootInfo = valid_info()
+    assert valid_framebuffer(b) && valid_boot_info(b)
+    assert valid_boot_info(BootInfo { width: 640, height: 480, stride: 640, fb_size: 1_228_800, pixel_format: 0, ..b })
+    assert valid_boot_info(BootInfo { stride: 65536, fb_size: 157_286_400, ..b })
+    assert valid_boot_info(BootInfo { width: 16384, height: 16384, stride: 16384, fb_size: 1_073_741_824, ..b })
+    assert valid_boot_info(BootInfo { entry: KERNEL_BASE, ..b })
+    assert valid_boot_info(BootInfo { entry: KERNEL_BASE + b.kernel_size - 1, ..b })
+    assert valid_boot_info(BootInfo { kernel_size: KERNEL_LIMIT - KERNEL_BASE, entry: KERNEL_LIMIT - 1, ..b })
+    assert valid_boot_info(BootInfo { stack_base: KERNEL_BASE - STACK_SIZE, ..b })
+    assert valid_boot_info(BootInfo { stack_base: 0x800000000000 - STACK_SIZE, ..b })
+    assert valid_boot_info(BootInfo { map_base: 0x800000000000 - 4096, ..b })
+    assert valid_boot_info(BootInfo { map_base: 0x00110000, ..b })
+    assert valid_boot_info(BootInfo { map_base: b.fb_base + b.fb_size, ..b })
+    assert valid_boot_info(BootInfo { desc_size: 40, map_size: 80, ..b })
+    assert valid_boot_info(BootInfo { desc_size: 4096, map_size: 16_777_216, ..b })
+}
+
+test "protocol: framebuffer rejects bad geometry, format, alignment, size, and window" {
+    let b: BootInfo = valid_info()
+    assert bad_fb(BootInfo { width: 639, ..b })
+    assert bad_fb(BootInfo { width: 16385, ..b })
+    assert bad_fb(BootInfo { height: 479, ..b })
+    assert bad_fb(BootInfo { height: 16385, ..b })
+    assert bad_fb(BootInfo { stride: 799, ..b })
+    assert bad_fb(BootInfo { stride: 65537, ..b })
+    assert bad_fb(BootInfo { pixel_format: 2, ..b })
+    assert bad_fb(BootInfo { fb_base: 0, ..b })
+    assert bad_fb(BootInfo { fb_base: 0x10000001, ..b })
+    assert bad_fb(BootInfo { fb_base: 0x800000000000, ..b })
+    assert bad_fb(BootInfo { fb_size: 0, ..b })
+    assert bad_fb(BootInfo { fb_size: b.fb_size - 1, ..b })
+    assert bad_fb(BootInfo { fb_base: 0x800000000000 - b.fb_size + 4, ..b })
+    assert bad_fb(BootInfo { width: std.u64.MAX, height: std.u64.MAX, stride: std.u64.MAX, ..b })
+    assert bad_fb(BootInfo { fb_size: std.u64.MAX, ..b })
+    assert bad_fb(BootInfo { fb_base: std.u64.MAX - 3, fb_size: 4, ..b })
+}
+
+test "protocol: header metadata is validated separately from framebuffer" {
+    let b: BootInfo = valid_info()
+    assert bad(BootInfo { magic: 0, ..b })
+    assert bad(BootInfo { magic: BOOT_MAGIC + 1, ..b })
+    assert bad(BootInfo { version: 0, ..b })
+    assert bad(BootInfo { version: 2, ..b })
+    assert bad(BootInfo { size: 143, ..b })
+    assert bad(BootInfo { size: 145, ..b })
+    let fb_only: BootInfo = BootInfo { magic: 0, version: 0, size: 0, map_base: 0, kernel_base: 0, stack_base: 0, ..b }
+    assert valid_framebuffer(fb_only) && !valid_boot_info(fb_only)
+}
+
+test "protocol: kernel fixed base, page span, entry bounds, and limit" {
+    let b: BootInfo = valid_info()
+    assert bad(BootInfo { kernel_base: 0, ..b })
+    assert bad(BootInfo { kernel_base: KERNEL_BASE + 1, ..b })
+    assert bad(BootInfo { kernel_base: KERNEL_BASE + 0x1000, ..b })
+    assert bad(BootInfo { kernel_base: KERNEL_LIMIT, ..b })
+    assert bad(BootInfo { kernel_size: 0, ..b })
+    assert bad(BootInfo { kernel_size: 4095, ..b })
+    assert bad(BootInfo { kernel_size: 0x1001, ..b })
+    assert bad(BootInfo { kernel_size: KERNEL_LIMIT - KERNEL_BASE + 4096, ..b })
+    assert bad(BootInfo { entry: KERNEL_BASE - 1, ..b })
+    assert bad(BootInfo { entry: KERNEL_BASE + b.kernel_size, ..b })
+    assert bad(BootInfo { entry: std.u64.MAX, ..b })
+}
+
+test "protocol: stack requires page alignment, fixed size, and low window" {
+    let b: BootInfo = valid_info()
+    assert bad(BootInfo { stack_base: 0, ..b })
+    assert bad(BootInfo { stack_base: b.stack_base + 16, ..b })
+    assert bad(BootInfo { stack_base: b.stack_base + 2048, ..b })
+    assert bad(BootInfo { stack_base: 0x800000000000, ..b })
+    assert bad(BootInfo { stack_base: std.u64.MAX - 4095, ..b })
+    assert bad(BootInfo { stack_base: 0x800000000000 - STACK_SIZE + 4096, ..b })
+    assert bad(BootInfo { stack_size: 0, ..b })
+    assert bad(BootInfo { stack_size: STACK_SIZE - 4096, ..b })
+    assert bad(BootInfo { stack_size: STACK_SIZE + 4096, ..b })
+}
+
+test "protocol: map enforces descriptors, size multiple, limits, alignment, and window" {
+    let b: BootInfo = valid_info()
+    assert bad(BootInfo { map_base: 0, ..b })
+    assert bad(BootInfo { map_base: 0x00200001, ..b })
+    assert bad(BootInfo { map_base: 0x800000000000, ..b })
+    assert bad(BootInfo { map_base: 0x800000000000 - 4096, map_size: 8192, ..b })
+    assert bad(BootInfo { map_base: std.u64.MAX - 4095, ..b })
+    assert bad(BootInfo { map_size: 0, ..b })
+    assert bad(BootInfo { map_size: 4097, ..b })
+    assert bad(BootInfo { desc_size: 48, map_size: 4096, ..b })
+    assert bad(BootInfo { desc_version: 0, ..b })
+    assert bad(BootInfo { desc_version: 2, ..b })
+    assert bad(BootInfo { desc_size: 0, ..b })
+    assert bad(BootInfo { desc_size: 39, ..b })
+    assert bad(BootInfo { desc_size: 44, ..b })
+    assert bad(BootInfo { desc_size: 4097, ..b })
+    assert bad(BootInfo { desc_size: 4096, map_size: 16_781_312, ..b })
+}
+
+test "protocol: all four regions must be disjoint" {
+    let b: BootInfo = valid_info()
+    assert bad(BootInfo { stack_base: KERNEL_BASE, ..b })
+    assert bad(BootInfo { stack_base: b.map_base, ..b })
+    assert bad(BootInfo { stack_base: b.fb_base, ..b })
+    assert bad(BootInfo { map_base: KERNEL_BASE, ..b })
+    assert bad(BootInfo { map_base: b.fb_base, ..b })
+    assert bad(BootInfo { fb_base: KERNEL_BASE, ..b })
+}

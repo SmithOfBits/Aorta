@@ -1,0 +1,125 @@
+/// Versioned UEFI x64 -> SysV kernel boot handoff for Aorta.
+namespace aorta;
+
+/// Fixed physical base of the Aorta kernel image.
+priv const KERNEL_BASE: u64 = 0x02000000
+
+/// Exclusive upper bound of the reserved kernel physical region.
+priv const KERNEL_LIMIT: u64 = 0x03000000
+
+/// Fixed kernel stack size in bytes.
+priv const STACK_SIZE: u64 = 65536
+
+/// BootInfo header magic: "AORTA001" as a little-endian u64.
+priv const BOOT_MAGIC: u64 = 0x3130304154524F41
+
+/// BootInfo protocol version.
+priv const BOOT_VERSION: u64 = 1
+
+/// BootInfo wire size in bytes (18 u64 fields).
+priv const BOOT_SIZE: u64 = 144
+
+/// Firmware-independent boot handoff record shared by the loader and kernel.
+@repr(C)
+@derive(Copy)
+priv struct BootInfo {
+    magic: u64 = BOOT_MAGIC,
+    version: u64 = BOOT_VERSION,
+    size: u64 = BOOT_SIZE,
+    fb_base: u64 = 0,
+    fb_size: u64 = 0,
+    width: u64 = 0,
+    height: u64 = 0,
+    stride: u64 = 0,
+    pixel_format: u64 = 0,
+    map_base: u64 = 0,
+    map_size: u64 = 0,
+    desc_size: u64 = 0,
+    desc_version: u64 = 0,
+    kernel_base: u64 = KERNEL_BASE,
+    kernel_size: u64 = 0,
+    entry: u64 = 0,
+    stack_base: u64 = 0,
+    stack_size: u64 = STACK_SIZE,
+}
+
+/// Whether [start, start + size) is non-empty and inside the low [0, 2^47) window.
+priv fn in_low_window(start: u64, size: u64) -> bool {
+    if size == 0 || start >= 0x800000000000 {
+        return false
+    }
+    size <= 0x800000000000 - start
+}
+
+/// Whether a framebuffer geometry, size, and location are usable.
+priv fn valid_framebuffer(info: BootInfo) -> bool {
+    if info.width < 640 || info.width > 16384 || info.height < 480 || info.height > 16384 {
+        return false
+    }
+    if info.pixel_format > 1 || info.fb_base == 0 || info.fb_base % 4 != 0 {
+        return false
+    }
+    if info.stride < info.width || info.stride > 65536 {
+        return false
+    }
+    if !in_low_window(info.fb_base, info.fb_size) {
+        return false
+    }
+    // Bounded stride*4 <= 256 KiB and height <= 16384 cap the span at 4 GiB,
+    // so neither multiplication can overflow u64.
+    let span: u64 = info.stride * 4 * info.height
+    span <= info.fb_size
+}
+
+/// Whether two non-empty half-open ranges overlap. Callers pass overflow-free ends.
+priv fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    a_start < b_end && b_start < a_end
+}
+
+/// Validate a complete BootInfo handoff, including its framebuffer and all regions.
+priv fn valid_boot_info(info: BootInfo) -> bool {
+    if info.magic != BOOT_MAGIC || info.version != BOOT_VERSION || info.size != BOOT_SIZE {
+        return false
+    }
+    if !valid_framebuffer(info) {
+        return false
+    }
+    if info.kernel_base != KERNEL_BASE || info.kernel_base % 4096 != 0 {
+        return false
+    }
+    if info.kernel_size == 0 || info.kernel_size % 4096 != 0 || info.kernel_size > KERNEL_LIMIT - KERNEL_BASE {
+        return false
+    }
+    let kernel_end: u64 = info.kernel_base + info.kernel_size
+    if info.entry < info.kernel_base || info.entry >= kernel_end {
+        return false
+    }
+    if info.stack_base == 0 || info.stack_base % 4096 != 0 || info.stack_size != STACK_SIZE {
+        return false
+    }
+    if !in_low_window(info.stack_base, info.stack_size) {
+        return false
+    }
+    if info.map_base == 0 || info.map_base % 4096 != 0 || info.desc_version != 1 {
+        return false
+    }
+    if info.desc_size < 40 || info.desc_size > 4096 || info.desc_size % 8 != 0 {
+        return false
+    }
+    if info.map_size == 0 || info.map_size > 16_777_216 || info.map_size % info.desc_size != 0 {
+        return false
+    }
+    if !in_low_window(info.map_base, info.map_size) {
+        return false
+    }
+    let stack_end: u64 = info.stack_base + info.stack_size
+    let map_end: u64 = info.map_base + info.map_size
+    let fb_end: u64 = info.fb_base + info.fb_size
+    if ranges_overlap(info.stack_base, stack_end, info.kernel_base, kernel_end) || ranges_overlap(info.stack_base, stack_end, info.map_base, map_end) || ranges_overlap(info.stack_base, stack_end, info.fb_base, fb_end) {
+        return false
+    }
+    if ranges_overlap(info.kernel_base, kernel_end, info.map_base, map_end) || ranges_overlap(info.kernel_base, kernel_end, info.fb_base, fb_end) || ranges_overlap(info.map_base, map_end, info.fb_base, fb_end) {
+        return false
+    }
+    true
+}

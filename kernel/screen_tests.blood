@@ -1,0 +1,99 @@
+/// Pure host tests for the Aorta boot screen: color packing, padded-stride
+/// mapping, layout scaling, hand-encoded font glyphs and decimal formatting.
+/// Framebuffer I/O lives in screen.asm and is proven in guest; no extern
+/// symbols, heap or absolute memory access are needed here.
+namespace aorta;
+
+priv const SCREEN_BG_RGB: u32 = 0x0012_0C0Au32
+priv const SCREEN_BG_BGR: u32 = 0x000A_0C12u32
+priv const SCREEN_TITLE_RGB: u32 = 0x004C_4CD0u32
+priv const SCREEN_TITLE_BGR: u32 = 0x00D0_4C4Cu32
+priv const SCREEN_TEXT_RGB: u32 = 0x00F0_EBE8u32
+priv const SCREEN_TEXT_BGR: u32 = 0x00E8_EBF0u32
+
+priv fn screen_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn screen_mock_info(base: u64, width: u64, height: u64, stride: u64, format: u64) -> BootInfo {
+    BootInfo {
+        fb_base: base,
+        fb_size: stride * height * 4u64,
+        width: width,
+        height: height,
+        stride: stride,
+        pixel_format: format,
+    }
+}
+
+test "color packing and padded-stride pixel mapping follow pixel_format" {
+    assert screen_pack_color(0u64, 10u8, 12u8, 18u8) == SCREEN_BG_RGB
+    assert screen_pack_color(1u64, 10u8, 12u8, 18u8) == SCREEN_BG_BGR
+    assert screen_pack_color(0u64, 208u8, 76u8, 76u8) == SCREEN_TITLE_RGB
+    assert screen_pack_color(1u64, 208u8, 76u8, 76u8) == SCREEN_TITLE_BGR
+    assert screen_pack_color(0u64, 232u8, 235u8, 240u8) == SCREEN_TEXT_RGB
+    assert screen_pack_color(1u64, 232u8, 235u8, 240u8) == SCREEN_TEXT_BGR
+
+    let info = screen_mock_info(0x1000_0000u64, 640u64, 480u64, 704u64, 0u64)
+    assert screen_pixel_address(info, 0u64, 0u64) == 0x1000_0000u64
+    assert screen_pixel_address(info, 1u64, 0u64) == 0x1000_0004u64
+    assert screen_pixel_address(info, 0u64, 1u64) == 0x1000_0000u64 + 704u64 * 4u64
+    assert screen_pixel_address(info, 639u64, 479u64) ==
+        0x1000_0000u64 + (479u64 * 704u64 + 639u64) * 4u64
+}
+
+test "layout chooses 3x or 2x scaling when text fits" {
+    let info = screen_mock_info(0x1000_0000u64, 640u64, 480u64, 704u64, 0u64)
+    assert screen_choose_scale(info, SCREEN_SUBTITLE_TEXT.len()) == 3u64
+    assert screen_choose_scale(info, 45u64) == 2u64
+    assert screen_choose_scale(info, 55u64) == 0u64
+}
+
+test "hand-encoded font maps boot text and the title probe pixel" {
+    assert screen_glyph_index(' ') == 0u64
+    assert screen_glyph_index('0') == 1u64
+    assert screen_glyph_index('9') == 10u64
+    assert screen_glyph_index('A') == 11u64
+    assert screen_glyph_index('Z') == 36u64
+    assert screen_glyph_index('-') == 37u64
+    assert screen_glyph_index('[') == 38u64
+    assert screen_glyph_index(']') == 39u64
+    assert screen_glyph_index(':') == 40u64
+    assert screen_glyph_index('?') == 42u64
+    assert screen_glyph_index('a') == 42u64
+    assert screen_glyph_row(screen_glyph_index(' '), 6u64) == 0x00u8
+    assert screen_glyph_row(screen_glyph_index('A'), 0u64) == 0x0Eu8
+    assert screen_glyph_row(screen_glyph_index('A'), 3u64) == 0x1Fu8
+    // Title 'A' row 0, column 1 (bit 4 is the leftmost column) is the readback probe.
+    assert (screen_glyph_row(screen_glyph_index('A'), 0u64) & 0x08u8) != 0u8
+}
+
+test "screen text formats resolution, descriptor count and conventional MiB" {
+    let res: [u8; 64] = [0u8; 64]
+    let res_len: u64 = screen_format_resolution(mut res, 640u64, 480u64)
+    assert screen_bytes_eq(res[0..res_len], b"RESOLUTION: 640 X 480")
+
+    let desc: [u8; 64] = [0u8; 64]
+    let desc_len: u64 = screen_format_memory_map(mut desc, 12u64)
+    assert screen_bytes_eq(desc[0..desc_len], b"MEMORY MAP: 12 DESCRIPTORS")
+
+    let desc_max: [u8; 64] = [0u8; 64]
+    let desc_max_len: u64 = screen_format_memory_map(mut desc_max, std.u64.MAX)
+    assert screen_bytes_eq(desc_max[0..desc_max_len], b"MEMORY MAP: 18446744073709551615 DESCRIPTORS")
+
+    let mem: [u8; 64] = [0u8; 64]
+    let mem_len: u64 = screen_format_memory(mut mem, 65536u64)
+    assert screen_bytes_eq(mem[0..mem_len], b"CONVENTIONAL MEMORY: 256 MIB")
+
+    let mem_small: [u8; 64] = [0u8; 64]
+    let mem_small_len: u64 = screen_format_memory(mut mem_small, 255u64)
+    assert screen_bytes_eq(mem_small[0..mem_small_len], b"CONVENTIONAL MEMORY: 0 MIB")
+}

@@ -1,0 +1,149 @@
+/// Pure host tests for memory-map accounting, ownership, stride, and overflow handling.
+namespace aorta;
+
+test "checked map arithmetic rejects overflow" {
+    let .Some(zero) = map_checked_add(0u64, 0u64) else { assert false; return }
+    assert zero == 0u64
+    let .Some(limit) = map_checked_add(std.u64.MAX - 1u64, 1u64) else { assert false; return }
+    assert limit == std.u64.MAX
+    assert map_checked_add(std.u64.MAX, 1u64) is .None
+    assert map_checked_add(1u64, std.u64.MAX) is .None
+}
+
+test "page byte and range arithmetic validates overflow" {
+    let .Some(zero) = map_checked_pages_bytes(0u64) else { assert false; return }
+    assert zero == 0u64
+    let .Some(one) = map_checked_pages_bytes(1u64) else { assert false; return }
+    assert one == 4096u64
+    let max_pages = std.u64.MAX / 4096u64
+    let .Some(bytes) = map_checked_pages_bytes(max_pages) else { assert false; return }
+    assert bytes == max_pages * 4096u64
+    assert map_checked_pages_bytes(max_pages + 1u64) is .None
+
+    let .Some(end) = map_checked_range_end(0x1000u64, 2u64) else { assert false; return }
+    assert end == 0x3000u64
+    let .Some(exact_end) = map_checked_range_end(std.u64.MAX - 4096u64, 1u64) else { assert false; return }
+    assert exact_end == std.u64.MAX
+    assert map_checked_range_end(std.u64.MAX - 4095u64, 1u64) is .None
+    assert map_checked_range_end(0x1000u64, max_pages + 1u64) is .None
+}
+
+test "descriptor count uses returned aligned stride and rejects malformed geometry" {
+    let .Some(n40) = map_descriptor_count(120u64, 40u64) else { assert false; return }
+    assert n40 == 3u64
+    let .Some(n48) = map_descriptor_count(144u64, 48u64) else { assert false; return }
+    assert n48 == 3u64
+    let .Some(n64) = map_descriptor_count(128u64, 64u64) else { assert false; return }
+    assert n64 == 2u64
+    assert map_descriptor_count(80u64, 40u64) == Option.Some(2u64)
+    assert map_descriptor_count(0u64, 40u64) is .None
+    assert map_descriptor_count(39u64, 40u64) is .None
+    assert map_descriptor_count(41u64, 40u64) is .None
+    assert map_descriptor_count(100u64, 39u64) is .None
+    assert map_descriptor_count(82u64, 41u64) is .None
+    assert map_descriptor_count(std.u64.MAX, 40u64) is .None
+}
+
+test "page geometry rejects zero pages and unaligned physical bases" {
+    assert map_page_geometry_ok(0u64, 1u64)
+    assert map_page_geometry_ok(0x2000000u64, 16u64)
+    assert !map_page_geometry_ok(0x1000u64, 0u64)
+    assert !map_page_geometry_ok(0x1001u64, 1u64)
+    assert !map_page_geometry_ok(0x1800u64, 2u64)
+    assert map_account_descriptor(MapSummary { descriptors: 0u64, conventional_pages: 0u64, conventional_regions: 0u64 }, 7u32, 0x1000u64, 0u64) is .None
+    assert map_account_descriptor(MapSummary { descriptors: 0u64, conventional_pages: 0u64, conventional_regions: 0u64 }, 7u32, 0x1001u64, 1u64) is .None
+}
+
+test "shared half-open range overlap is nonempty and boundary-exact" {
+    assert !ranges_overlap(0u64, 4096u64, 4096u64, 8192u64)
+    assert ranges_overlap(0u64, 4096u64, 4095u64, 8192u64)
+    assert ranges_overlap(0x1000u64, 0x3000u64, 0x2000u64, 0x4000u64)
+    assert ranges_overlap(0x2000000u64, 0x2004000u64, 0x2003000u64, 0x2005000u64)
+}
+
+test "descriptor accounting inspects every entry and counts conventional pages" {
+    let s0 = MapSummary { descriptors: 0u64, conventional_pages: 0u64, conventional_regions: 0u64 }
+    assert s0.descriptors == 0u64 && s0.conventional_pages == 0u64 && s0.conventional_regions == 0u64
+
+    let .Some(s1) = map_account_descriptor(s0, 7u32, 0x1000u64, 3u64) else { assert false; return }
+    assert s1.descriptors == 1u64 && s1.conventional_pages == 3u64 && s1.conventional_regions == 1u64
+    let .Some(s2) = map_account_descriptor(s1, 2u32, 0x4000u64, 5u64) else { assert false; return }
+    assert s2.descriptors == 2u64 && s2.conventional_pages == 3u64 && s2.conventional_regions == 1u64
+    let .Some(s3) = map_account_descriptor(s2, 4u32, 0x9000u64, 8u64) else { assert false; return }
+    assert s3.descriptors == 3u64 && s3.conventional_pages == 3u64 && s3.conventional_regions == 1u64
+    let .Some(s4) = map_account_descriptor(s3, 7u32, 0x11000u64, 2u64) else { assert false; return }
+    assert s4.descriptors == 4u64 && s4.conventional_pages == 5u64 && s4.conventional_regions == 2u64
+}
+
+test "descriptor accounting rejects count, page-sum, and physical-range overflow" {
+    assert map_account_descriptor(MapSummary { descriptors: std.u64.MAX, conventional_pages: 0u64, conventional_regions: 0u64 }, 2u32, 0u64, 1u64) is .None
+    assert map_account_descriptor(MapSummary { descriptors: 0u64, conventional_pages: std.u64.MAX - 1u64, conventional_regions: 0u64 }, 7u32, 0u64, 2u64) is .None
+    assert map_account_descriptor(MapSummary { descriptors: 0u64, conventional_pages: 0u64, conventional_regions: std.u64.MAX }, 7u32, 0u64, 1u64) is .None
+    assert map_account_descriptor(MapSummary { descriptors: 0u64, conventional_pages: 0u64, conventional_regions: 0u64 }, 2u32, std.u64.MAX - 4095u64, 1u64) is .None
+    let max_pages = std.u64.MAX / 4096u64
+    assert map_account_descriptor(MapSummary { descriptors: 0u64, conventional_pages: 0u64, conventional_regions: 0u64 }, 7u32, 0u64, max_pages + 1u64) is .None
+}
+
+test "ownership requires full type-1 kernel and type-2 stack descriptors" {
+    let k0: u64 = 0x2000000u64
+    let k1: u64 = 0x2003000u64
+    let s0: u64 = 0x1040000u64
+    let s1: u64 = 0x1050000u64
+    let own0 = map_ownership_start()
+
+    let .Some(kernel_only) = map_ownership_step(own0, 1u32, k0, k1, k0, k1, s0, s1) else { assert false; return }
+    assert kernel_only.kernel_in_loader_code && !kernel_only.stack_in_loader_data
+    assert !map_ownership_complete(kernel_only)
+    let .Some(stack_only) = map_ownership_step(own0, 2u32, s0, s1, k0, k1, s0, s1) else { assert false; return }
+    assert !stack_only.kernel_in_loader_code && stack_only.stack_in_loader_data
+    let .Some(complete) = map_ownership_step(kernel_only, 2u32, s0, s1, k0, k1, s0, s1) else { assert false; return }
+    assert map_ownership_complete(complete)
+
+    // Descriptors larger than the owned ranges (merged/neighbouring coverage) are valid.
+    let .Some(merged1) = map_ownership_step(own0, 1u32, k0, k1 + 0x1000u64, k0, k1, s0, s1) else { assert false; return }
+    assert merged1.kernel_in_loader_code
+    let .Some(merged2) = map_ownership_step(merged1, 2u32, s0 - 0x1000u64, s1, k0, k1, s0, s1) else { assert false; return }
+    assert map_ownership_complete(merged2)
+
+    // Wrong types are rejected individually against an otherwise valid state.
+    let .Some(wrong_kernel) = map_ownership_step(stack_only, 2u32, k0, k1, k0, k1, s0, s1) else { assert false; return }
+    assert !wrong_kernel.kernel_in_loader_code && wrong_kernel.stack_in_loader_data
+    let .Some(wrong_stack) = map_ownership_step(kernel_only, 1u32, s0, s1, k0, k1, s0, s1) else { assert false; return }
+    assert wrong_stack.kernel_in_loader_code && !wrong_stack.stack_in_loader_data
+
+    // Endpoint holes use disjoint descriptors with a genuine uncovered middle page.
+    let .Some(hole_lo) = map_ownership_step(stack_only, 1u32, k0, k0 + 0x1000u64, k0, k1, s0, s1) else { assert false; return }
+    assert !hole_lo.kernel_in_loader_code && hole_lo.stack_in_loader_data
+    let .Some(hole_hi) = map_ownership_step(hole_lo, 1u32, k1 - 0x1000u64, k1, k0, k1, s0, s1) else { assert false; return }
+    assert !hole_hi.kernel_in_loader_code && hole_hi.stack_in_loader_data
+    assert !map_ownership_complete(hole_hi)
+
+    // A true contiguous split across two type-1 descriptors is still not one descriptor.
+    let .Some(split_k1) = map_ownership_step(stack_only, 1u32, k0, k0 + 0x1000u64, k0, k1, s0, s1) else { assert false; return }
+    assert !split_k1.kernel_in_loader_code && split_k1.stack_in_loader_data
+    let .Some(split_k2) = map_ownership_step(split_k1, 1u32, k0 + 0x1000u64, k1, k0, k1, s0, s1) else { assert false; return }
+    assert !split_k2.kernel_in_loader_code && split_k2.stack_in_loader_data
+
+    // Stack coverage likewise fails across a gap (or contiguous split).
+    let .Some(split_s1) = map_ownership_step(kernel_only, 2u32, s0, s0 + 0x1000u64, k0, k1, s0, s1) else { assert false; return }
+    assert split_s1.kernel_in_loader_code && !split_s1.stack_in_loader_data
+    let .Some(split_s2) = map_ownership_step(split_s1, 2u32, s1 - 0x1000u64, s1, k0, k1, s0, s1) else { assert false; return }
+    assert split_s2.kernel_in_loader_code && !split_s2.stack_in_loader_data
+    assert !map_ownership_complete(split_s2)
+
+    // Type 7 (conventional) must not overlap either owned range.
+    assert map_ownership_step(complete, 7u32, k0, k1, k0, k1, s0, s1) is .None
+    assert map_ownership_step(complete, 7u32, s0, s1, k0, k1, s0, s1) is .None
+    let .Some(adjacent) = map_ownership_step(complete, 7u32, k1, k1 + 0x1000u64, k0, k1, s0, s1) else { assert false; return }
+    assert map_ownership_complete(adjacent)
+}
+
+test "boot info readable gate rejects null, unaligned, and high canonical addresses" {
+    assert kernel_boot_info_readable(0x2000000u64)
+    assert kernel_boot_info_readable(0x7FFFFFFFF000u64)
+    assert !kernel_boot_info_readable(0u64)
+    assert !kernel_boot_info_readable(0x2000001u64)
+    assert !kernel_boot_info_readable(0x2000FFFu64)
+    assert !kernel_boot_info_readable(0x800000000000u64)
+    assert !kernel_boot_info_readable(0xFFFF800000000000u64)
+}
