@@ -199,6 +199,29 @@ def require_no_fatal(events):
         raise QmpError(bad)
 
 
+def poll_failure(state, info, events, deadline, timeout, now, returncode, eof):
+    """Return a failure reason for one serial/QMP poll tick, or None to continue.
+
+    The hard deadline is checked before ``state == "complete"`` so a slow run that
+    reaches its markers at or after the deadline is still rejected.
+    """
+    if state == "fail":
+        return info
+    bad = fatal_event(events)
+    if bad:
+        return bad
+    if now >= deadline:
+        detail = "markers arrived at deadline" if state == "complete" else info
+        return f"timeout after {timeout:g}s: {detail}"
+    if returncode is not None:
+        if state == "complete":
+            return "QEMU exited before controlled halt (return/reset)"
+        return f"QEMU exited before markers (code {returncode}): {info}"
+    if eof:
+        return "QMP connection closed before markers"
+    return None
+
+
 def registers_halted(dump):
     flags = re.search(r"\b[RE]FL=([0-9A-Fa-f]+)\b", dump)
     if "IF=1" in dump or "DF=1" in dump or not flags:
@@ -323,7 +346,15 @@ def screendump(qmp, log_dir):
     return ppm
 
 
-def gate(mode, image_raw, memory, timeout, log_dir_raw, expect_error=None):
+def gate(mode, image_raw, memory, timeout, log_dir_raw, expect_error=None, *,
+         serial_validator=None, after_stop=None):
+    """Run one guest under QEMU with the common deadline/QMP/screendump gate.
+
+    Optional hooks let specialized suites reuse the gate without changing the
+    default smoke/test behavior: ``serial_validator(data, final=False)`` replaces
+    the fixed marker check and ``after_stop(qmp, log_dir, dump)`` runs while
+    vCPUs are stopped.
+    """
     env, image = os.environ, resolve(image_raw, "image")
     log_dir = Path(log_dir_raw).expanduser().resolve()
     serial, stderr = log_dir / "serial.log", log_dir / "qemu-stderr.log"
@@ -340,6 +371,12 @@ def gate(mode, image_raw, memory, timeout, log_dir_raw, expect_error=None):
     if expect_error is not None:
         expected = FULL_MARKERS[:3 if expect_error == "MISSING" else 4] + (f"AORTA:ERROR:{expect_error}",)
     full_success = mode == "test" and expect_error is None
+
+    def validate_serial(data, final=False):
+        if serial_validator is not None:
+            return serial_validator(data, final=final)
+        return check_serial(data, expected, final=final, strict_full=full_success)
+
     deadline = time.monotonic() + timeout
     proc = qmp = shot = None
     passed, reason, dump = False, None, ""
@@ -355,30 +392,10 @@ def gate(mode, image_raw, memory, timeout, log_dir_raw, expect_error=None):
             qmp = Qmp(proc, qmplog)
             qmp.handshake(time.monotonic() + min(5.0, max(0.1, deadline - time.monotonic())))
             while True:
-                state, info = check_serial(serial.read_bytes(), expected, strict_full=full_success)
-                bad = fatal_event(qmp.events)
-                if state == "fail":
-                    reason = info
-                    break
-                if bad:
-                    reason = bad
-                    break
-                # Enforce the hard deadline before accepting markers: a late marker
-                # must not turn an already timed-out run into a pass.
-                if time.monotonic() >= deadline:
-                    detail = "markers arrived at deadline" if state == "complete" else info
-                    reason = f"timeout after {timeout:g}s: {detail}"
-                    break
-                if proc.poll() is not None:
-                    if state == "complete":
-                        reason = "QEMU exited before controlled halt (return/reset)"
-                    else:
-                        reason = f"QEMU exited before markers (code {proc.returncode}): {info}"
-                    break
-                if qmp.eof:
-                    reason = "QMP connection closed before markers"
-                    break
-                if state == "complete":
+                state, info = validate_serial(serial.read_bytes())
+                reason = poll_failure(state, info, qmp.events, deadline, timeout,
+                                      time.monotonic(), proc.poll(), qmp.eof)
+                if reason or state == "complete":
                     break
                 qmp.pump(max(0.0, min(0.05, deadline - time.monotonic())))
             if reason is None:
@@ -394,9 +411,12 @@ def gate(mode, image_raw, memory, timeout, log_dir_raw, expect_error=None):
                 require_no_fatal(qmp.events)
                 shot = screendump(qmp, log_dir)
                 require_no_fatal(qmp.events)
+                if after_stop is not None:
+                    after_stop(qmp, log_dir, dump)
+                    require_no_fatal(qmp.events)
                 qmp.command("quit")
                 code = proc.wait(timeout=5.0)
-                state, info = check_serial(serial.read_bytes(), expected, final=True, strict_full=full_success)
+                state, info = validate_serial(serial.read_bytes(), final=True)
                 if code != 0:
                     raise QmpError(f"QEMU exited with status {code}")
                 if state != "complete":

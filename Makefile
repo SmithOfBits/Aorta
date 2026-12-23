@@ -1,6 +1,9 @@
 SHELL := /bin/bash
 .DEFAULT_GOAL := image
 
+ifndef MODE
+MODE_DEFAULTED := 1
+endif
 MODE ?= release
 MEMORY ?= 256
 TIMEOUT ?= 35
@@ -27,10 +30,13 @@ EFI := $(BUILD_DIR)/BOOTX64.EFI
 MAP := $(BUILD_DIR)/BOOTX64.map
 KERNEL := $(BUILD_DIR)/aorta.elf
 IMAGE := $(BUILD_DIR)/aorta.img
+EXCEPTIONS_IMAGE_DIR := $(BUILD_DIR)/exceptions
+EXCEPTION_IMAGES := $(addprefix $(EXCEPTIONS_IMAGE_DIR)/,bp/aorta.img ud/aorta.img gp/aorta.img)
+EXCEPTION_ELFS := $(EXCEPTION_IMAGES:.img=.elf)
 HOST_ENV := source tools/host-env.sh &&
 
 .DELETE_ON_ERROR:
-.PHONY: setup doctor host bootloader kernel image default smoke test test-qemu check check-artifacts run run-headless debug clean
+.PHONY: setup doctor host bootloader kernel image default smoke test test-qemu check check-artifacts run run-headless debug clean exception-images test-exceptions
 
 setup:
 	tools/setup-blood.sh
@@ -72,6 +78,28 @@ $(IMAGE): $(EFI) $(KERNEL) tools/image.sh tools/host-env.sh Makefile | $(BUILD_D
 image: $(IMAGE)
 default: image
 
+$(EXCEPTIONS_IMAGE_DIR)/bp/probe.o: tests/probe.asm tools/host-env.sh Makefile | $(BUILD_DIR)
+	mkdir -p $(dir $@)
+	$(HOST_ENV) nasm -f elf64 -DPROBE_BP tests/probe.asm -o $@
+
+$(EXCEPTIONS_IMAGE_DIR)/ud/probe.o: tests/probe.asm tools/host-env.sh Makefile | $(BUILD_DIR)
+	mkdir -p $(dir $@)
+	$(HOST_ENV) nasm -f elf64 -DPROBE_UD tests/probe.asm -o $@
+
+$(EXCEPTIONS_IMAGE_DIR)/gp/probe.o: tests/probe.asm tools/host-env.sh Makefile | $(BUILD_DIR)
+	mkdir -p $(dir $@)
+	$(HOST_ENV) nasm -f elf64 -DPROBE_GP tests/probe.asm -o $@
+
+$(EXCEPTION_ELFS): $(EXCEPTIONS_IMAGE_DIR)/%/aorta.elf: $(KERNEL_OBJS) $(EXCEPTIONS_IMAGE_DIR)/%/probe.o linker/kernel.ld tools/host-env.sh Makefile | $(BUILD_DIR)
+	mkdir -p $(dir $@)
+	$(HOST_ENV) ld.lld -nostdlib -static -z max-page-size=4096 --no-undefined --build-id=none --wrap=aorta_load_tables --wrap=exception_dispatch -T linker/kernel.ld $(KERNEL_OBJS) $(EXCEPTIONS_IMAGE_DIR)/$*/probe.o -o $@
+
+$(EXCEPTION_IMAGES): $(EXCEPTIONS_IMAGE_DIR)/%/aorta.img: $(EXCEPTIONS_IMAGE_DIR)/%/aorta.elf $(EFI) tools/image.sh tools/host-env.sh Makefile | $(BUILD_DIR)
+	mkdir -p $(dir $@)
+	$(HOST_ENV) bash tools/image.sh $@ $(EFI) $(EXCEPTIONS_IMAGE_DIR)/$*/aorta.elf
+
+exception-images: $(IMAGE) $(EXCEPTION_IMAGES)
+
 host:
 	$(HOST_ENV) blood check
 	$(HOST_ENV) blood lint
@@ -95,6 +123,17 @@ test: host
 	$(MAKE) MODE=dev test-qemu
 	$(MAKE) MODE=release check-artifacts
 	$(MAKE) MODE=release test-qemu
+
+ifeq ($(MODE_DEFAULTED),1)
+test-exceptions:
+	$(MAKE) MODE=dev test-exceptions
+	$(MAKE) MODE=release test-exceptions
+else
+test-exceptions:
+	$(MAKE) MODE=$(MODE) check-artifacts
+	$(MAKE) MODE=$(MODE) exception-images
+	$(HOST_ENV) python3 tests/exceptions.py $(BUILD_DIR) --timeout $(TIMEOUT)
+endif
 
 run: $(IMAGE)
 	$(HOST_ENV) python3 tools/qemu.py run $(IMAGE) --memory $(MEMORY)
